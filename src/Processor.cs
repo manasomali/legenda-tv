@@ -33,11 +33,15 @@ namespace LegendaTV
 
     sealed class StreamInfo
     {
+        public int Index;
         public string Type = "";
         public string Codec = "";
         public string Language = "";
+        public string Title = "";
         public int Channels;
         public bool Default;
+        public bool Forced;
+        public bool HearingImpaired;
         public bool AttachedPic;
     }
 
@@ -56,7 +60,10 @@ namespace LegendaTV
     sealed class Job
     {
         public string Video;
+        // null when no .srt matched; then the video's own Portuguese subtitle is kept, if it has one.
         public string Subtitle;
+        public string NoSubtitleReason;
+        public bool HeaderLogged;
     }
 
     // A failure that only concerns one file: it is logged and the next file goes on.
@@ -65,23 +72,34 @@ namespace LegendaTV
         public FileProblem(string message) : base(message) { }
     }
 
-    // Makes each video's .srt its only subtitle track. Video and audio are stream-copied
-    // (audio is re-encoded to AC3 only when asked), the result is checked, and only then
-    // does it replace the original.
+    // Makes each video's .srt its only subtitle track or, without an .srt, keeps only the
+    // Portuguese subtitle the video already has. Video and audio are stream-copied (audio is
+    // re-encoded to AC3 only when asked), the result is checked, and only then does it
+    // replace the original.
     sealed class Processor
     {
-        enum Result { Done, AlreadyReady, Cancelled }
+        enum Result { Done, AlreadyReady, Missing, Cancelled }
 
         const string TempMarker = ".legendatv-tmp";
         const string SubtitleTitle = "Português (Brasil)";
         const long Fat32Limit = 4L * 1024 * 1024 * 1024 - 1;
         const long MaxSubtitleBytes = 20L * 1024 * 1024;
         const long SpaceMargin = 512L * 1024 * 1024;
-        // Share of a video's progress for writing; checking reads the new file back and takes the rest.
+        // Shares of a video's progress. Reading an embedded text subtitle and checking the new
+        // file each read the whole video; writing reads and writes it.
+        const double ReadShare = 0.2;
         const double WriteShare = 0.7;
 
         static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".avi" };
         static readonly HashSet<string> TvAudioCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "aac", "ac3", "mp3", "mp2" };
+        // Text subtitles are rewritten as SRT (mov_text in .mp4); image ones are copied, and only fit in .mkv.
+        static readonly HashSet<string> TextSubtitleCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text" };
+        static readonly HashSet<string> ImageSubtitleCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle" };
+        static readonly HashSet<string> PortugueseLanguages = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "por", "pt", "pob", "pt-br", "pt_br", "ptbr", "pt-pt" };
+        static readonly Regex BrazilianTag = new Regex(@"bra[sz]il|pt[-_ ]?br|\bpob\b", RegexOptions.IgnoreCase);
+        static readonly Regex EuropeanTag = new Regex(@"portugal|europe|pt[-_ ]?pt\b", RegexOptions.IgnoreCase);
+        static readonly Regex ForcedTag = new Regex(@"forced|for[çc]ad", RegexOptions.IgnoreCase);
+        static readonly Regex HearingImpairedTag = new Regex(@"\bsdh\b|\bcc\b|surdos", RegexOptions.IgnoreCase);
         static readonly Regex SeasonEpisode = new Regex(@"(?<![a-z])s(\d{1,2})[ ._-]*e(\d{1,3})(?!\d)", RegexOptions.IgnoreCase);
         static readonly Regex CrossEpisode = new Regex(@"(?<!\d)(\d{1,2})x(\d{2})(?!\d)", RegexOptions.IgnoreCase);
         static readonly Regex PortugueseTag = new Regex(@"(?:^|[ ._\-\[(])(?:pt[-_ ]?br|ptbr|pob|pt|por|portugu\w*|brazilian|brasil|brazil)(?:$|[ ._\-\])])", RegexOptions.IgnoreCase);
@@ -154,7 +172,7 @@ namespace LegendaTV
             var summary = new Summary();
             reporter.Log("Procurando vídeos em " + root);
             List<Job> jobs = FindJobs(root, summary);
-            reporter.Log(string.Format("{0} vídeo(s) com legenda para processar.", jobs.Count));
+            reporter.Log(string.Format("{0} vídeo(s) para processar.", jobs.Count));
 
             for (int i = 0; i < jobs.Count && !cancelled; i++)
             {
@@ -164,12 +182,14 @@ namespace LegendaTV
                     {
                         case Result.Done: summary.Done++; break;
                         case Result.AlreadyReady: summary.AlreadyReady++; break;
+                        case Result.Missing: summary.Missing++; break;
                     }
                 }
                 catch (Exception ex)
                 {
                     if (cancelled) break;
                     summary.Failed++;
+                    LogHeader(jobs[i], root);
                     reporter.Log("  ✖ " + (ex is FileProblem ? ex.Message : "erro: " + ex.Message));
                 }
             }
@@ -207,15 +227,18 @@ namespace LegendaTV
                 foreach (string video in videos)
                 {
                     string reason;
-                    string subtitle = MatchSubtitle(video, videos, subtitles, out reason);
-                    if (subtitle != null)
-                    {
-                        jobs.Add(new Job { Video = video, Subtitle = subtitle });
-                    }
-                    else
+                    bool ambiguous;
+                    string subtitle = MatchSubtitle(video, videos, subtitles, out reason, out ambiguous);
+                    // With several candidate .srt files the choice is the user's; the embedded subtitle
+                    // is only the fallback when there is no .srt for the video at all.
+                    if (ambiguous)
                     {
                         summary.Missing++;
                         reporter.Log("• " + Relative(root, video) + ": " + reason + ", ignorado");
+                    }
+                    else
+                    {
+                        jobs.Add(new Job { Video = video, Subtitle = subtitle, NoSubtitleReason = reason });
                     }
                 }
             }
@@ -275,9 +298,11 @@ namespace LegendaTV
 
         // In order: video.pt-BR.srt (or another Portuguese tag), video.srt, the same episode
         // code (S01E02 / 1x02), and finally the only .srt of a folder with a single video.
-        static string MatchSubtitle(string video, List<string> videos, List<string> subtitles, out string reason)
+        // ambiguous: several .srt files fit and none is clearly the one.
+        static string MatchSubtitle(string video, List<string> videos, List<string> subtitles, out string reason, out bool ambiguous)
         {
             reason = null;
+            ambiguous = false;
             if (subtitles.Count == 0)
             {
                 reason = "nenhum .srt na pasta";
@@ -299,6 +324,7 @@ namespace LegendaTV
             if (tagged.Count > 1)
             {
                 reason = "mais de um .srt em português com o nome do vídeo";
+                ambiguous = true;
                 return null;
             }
 
@@ -312,6 +338,7 @@ namespace LegendaTV
                     List<string> portuguese = same.Where(s => PortugueseTag.IsMatch(Path.GetFileNameWithoutExtension(s))).ToList();
                     if (portuguese.Count == 1) return portuguese[0];
                     reason = "mais de um .srt para o mesmo episódio";
+                    ambiguous = true;
                     return null;
                 }
             }
@@ -344,14 +371,33 @@ namespace LegendaTV
             bool sameFile = string.Equals(final, video, StringComparison.OrdinalIgnoreCase);
             string temp = Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + TempMarker + outExt);
 
-            reporter.Log("");
-            reporter.Log("▶ " + Relative(root, video));
-            reporter.Log("  legenda: " + Path.GetFileName(job.Subtitle));
             reporter.Progress(index, count, name, "Analisando", 0);
-
-            MediaInfo source = Probe(video);
+            MediaInfo source;
+            StreamInfo embedded = null;
+            if (job.Subtitle != null)
+            {
+                LogHeader(job, root);
+                reporter.Log("  legenda: " + Path.GetFileName(job.Subtitle));
+                source = Probe(video);
+            }
+            else
+            {
+                source = Probe(video);
+                string why;
+                embedded = ChoosePortuguese(source, out why);
+                if (embedded == null)
+                {
+                    reporter.Log("• " + Relative(root, video) + ": " + job.NoSubtitleReason + " e " + why + ", ignorado");
+                    return Result.Missing;
+                }
+                LogHeader(job, root);
+                reporter.Log("  sem .srt: fica a legenda em português do vídeo (" + Describe(embedded) + ")");
+            }
             if (source.Of("video").Count == 0) throw new FileProblem("não encontrei imagem neste arquivo");
-            if (sameFile && IsReady(source, video, job.Subtitle))
+            bool image = embedded != null && !TextSubtitleCodecs.Contains(embedded.Codec);
+            if (image && outExt != ".mkv")
+                throw new FileProblem("essa legenda é imagem e só cabe em .mkv; ligue \"Salvar como .mkv\"");
+            if (sameFile && IsReady(source, video, job.Subtitle, outExt))
             {
                 reporter.Log("  ✔ já estava pronto");
                 WarnIfTooBigForFat32(video);
@@ -365,37 +411,66 @@ namespace LegendaTV
             if (free >= 0 && free < size + SpaceMargin)
                 throw new FileProblem("falta espaço no disco: precisa de uns " + FormatSize(size + SpaceMargin) + " livres");
 
-            string encoding;
-            string text = ReadSubtitle(job.Subtitle, out encoding);
-            MatchCollection cues = Cue.Matches(text);
-            if (cues.Count == 0) throw new FileProblem("o .srt não tem nenhuma fala reconhecível");
-            double lastCue = cues.Cast<Match>().Max(m => CueEnd(m));
-            reporter.Log(string.Format("  {0} falas, texto em {1}", cues.Count, encoding));
-
-            // ffmpeg gets the subtitle already converted to UTF-8, whatever the original encoding.
             string work = Path.Combine(Path.GetTempPath(), "legendatv-" + Guid.NewGuid().ToString("N"));
-            string srt = work + ".srt";
+            string srt = null;
             string check = work + ".check.srt";
             bool keepTemp = false;
             try
             {
-                File.WriteAllText(srt, text, Utf8);
-                string parsed = ExtractSubtitle(srt, check, 0, null);
-                if (cancelled) return Result.Cancelled;
-                if (parsed == null) throw new FileProblem("o ffmpeg não conseguiu ler o .srt");
-                int expected = Cue.Matches(parsed).Count;
+                // What the new file must carry: the number of cues (text) or of packets (image).
+                long expected;
+                double lastCue = 0;
+                double writeFrom = 0;
+                if (embedded == null)
+                {
+                    string encoding;
+                    string text = ReadSubtitle(job.Subtitle, out encoding);
+                    MatchCollection cues = Cue.Matches(text);
+                    if (cues.Count == 0) throw new FileProblem("o .srt não tem nenhuma fala reconhecível");
+                    lastCue = cues.Cast<Match>().Max(m => CueEnd(m));
+                    reporter.Log(string.Format("  {0} falas, texto em {1}", cues.Count, encoding));
+
+                    // ffmpeg gets the subtitle already converted to UTF-8, whatever the original encoding.
+                    srt = work + ".srt";
+                    File.WriteAllText(srt, text, Utf8);
+                    string parsed = ExtractSubtitle(srt, "0:s:0", check, 0, null);
+                    if (cancelled) return Result.Cancelled;
+                    if (parsed == null) throw new FileProblem("o ffmpeg não conseguiu ler o .srt");
+                    expected = Cue.Matches(parsed).Count;
+                }
+                else if (!image)
+                {
+                    string parsed = ExtractSubtitle(video, "0:" + embedded.Index.ToString(CultureInfo.InvariantCulture), check,
+                        source.Duration, Stage(index, count, name, "Lendo a legenda", 0, ReadShare));
+                    if (cancelled) return Result.Cancelled;
+                    if (parsed == null) throw new FileProblem("o ffmpeg não conseguiu ler a legenda do vídeo");
+                    MatchCollection cues = Cue.Matches(parsed);
+                    if (cues.Count == 0) throw new FileProblem("a legenda em português do vídeo não tem nenhuma fala");
+                    lastCue = cues.Cast<Match>().Max(m => CueEnd(m));
+                    expected = cues.Count;
+                    reporter.Log(string.Format("  {0} falas", cues.Count));
+                    writeFrom = ReadShare;
+                }
+                else
+                {
+                    reporter.Progress(index, count, name, "Lendo a legenda", 0);
+                    expected = CountPackets(video, embedded.Index.ToString(CultureInfo.InvariantCulture));
+                    if (cancelled) return Result.Cancelled;
+                    if (expected <= 0) throw new FileProblem("não consegui ler a legenda em imagem do vídeo, ou ela está vazia");
+                    reporter.Log("  legenda em imagem: vai como está, sem conversão");
+                    writeFrom = ReadShare;
+                }
 
                 TryDelete(temp); // leftover from an interrupted run
                 var notes = new List<string>();
                 var errors = new List<string>();
-                int code = RunFfmpeg(BuildArgs(video, ext, srt, source, outExt, temp, notes), source.Duration,
-                    f => reporter.Progress(index, count, name, "Gravando", f * WriteShare), errors);
+                int code = RunFfmpeg(BuildArgs(video, ext, srt, embedded, source, outExt, temp, notes), source.Duration,
+                    Stage(index, count, name, "Gravando", writeFrom, WriteShare), errors);
                 if (cancelled) return Result.Cancelled;
                 if (code != 0) throw new FileProblem("o ffmpeg falhou: " + LastLines(errors, code));
 
-                reporter.Progress(index, count, name, "Conferindo", WriteShare);
-                string problem = Verify(source, temp, outExt == ".mkv" && ext == ".mkv", expected, lastCue, check,
-                    f => reporter.Progress(index, count, name, "Conferindo", WriteShare + f * (1 - WriteShare)));
+                string problem = Verify(source, temp, outExt == ".mkv" && ext == ".mkv", image, expected, lastCue, check,
+                    Stage(index, count, name, "Conferindo", WriteShare, 1));
                 if (cancelled) return Result.Cancelled;
                 if (problem != null) throw new FileProblem("a conferência falhou (" + problem + "); o original não foi alterado");
 
@@ -443,8 +518,8 @@ namespace LegendaTV
                     reporter.Log("  agora é " + Path.GetFileName(final));
                 }
 
-                int removed = source.Of("subtitle").Count;
-                if (removed > 0) reporter.Log(string.Format("  legendas antigas removidas: {0}", removed));
+                int removed = source.Of("subtitle").Count - (embedded != null ? 1 : 0);
+                if (removed > 0) reporter.Log(string.Format("  legendas removidas: {0}", removed));
                 foreach (string note in notes) reporter.Log("  " + note);
                 reporter.Log("  ✔ pronto (" + FormatSize(new FileInfo(final).Length) + ")");
                 WarnIfTooBigForFat32(final);
@@ -458,22 +533,84 @@ namespace LegendaTV
             }
         }
 
-        // Already has exactly one Portuguese subtitle, written after the .srt last changed.
-        bool IsReady(MediaInfo info, string video, string subtitle)
+        // Already has exactly one subtitle, in Portuguese. With an .srt, the video must be newer than it;
+        // without one, the track must also be on by default and in a format the TV reads.
+        bool IsReady(MediaInfo info, string video, string subtitle, string outExt)
         {
             List<StreamInfo> subtitles = info.Of("subtitle");
             if (subtitles.Count != 1 || subtitles[0].Language != "por") return false;
             if (options.ConvertAudio && info.Of("audio").Any(a => !TvAudioCodecs.Contains(a.Codec))) return false;
-            return File.GetLastWriteTimeUtc(subtitle) <= File.GetLastWriteTimeUtc(video);
+            if (subtitle != null) return File.GetLastWriteTimeUtc(subtitle) <= File.GetLastWriteTimeUtc(video);
+            StreamInfo only = subtitles[0];
+            string text = outExt == ".mkv" ? "subrip" : "mov_text";
+            return only.Default && !only.Forced && (only.Codec == text || ImageSubtitleCodecs.Contains(only.Codec));
         }
 
-        List<string> BuildArgs(string video, string ext, string srt, MediaInfo source, string outExt, string temp, List<string> notes)
+        // The Portuguese (Brazil) subtitle to keep when there is no .srt. Forced tracks, tracks from
+        // Portugal and formats that cannot be kept are out; then Brazilian-labelled first, text before
+        // image, without SDH before with it, the default track first. reason says why there is none.
+        static StreamInfo ChoosePortuguese(MediaInfo info, out string reason)
+        {
+            List<StreamInfo> subtitles = info.Of("subtitle");
+            List<StreamInfo> portuguese = subtitles.Where(IsPortuguese).ToList();
+            List<StreamInfo> brazilian = portuguese.Where(s => !EuropeanTag.IsMatch(s.Language + " " + s.Title)).ToList();
+            List<StreamInfo> full = brazilian.Where(s => !s.Forced && !ForcedTag.IsMatch(s.Title)).ToList();
+            List<StreamInfo> usable = full.Where(s => TextSubtitleCodecs.Contains(s.Codec) || ImageSubtitleCodecs.Contains(s.Codec)).ToList();
+            reason = subtitles.Count == 0 ? "o vídeo não tem legenda embutida"
+                : portuguese.Count == 0 ? "o vídeo não tem legenda em português"
+                : brazilian.Count == 0 ? "a legenda em português do vídeo é de Portugal"
+                : full.Count == 0 ? "o vídeo só tem a legenda forçada em português"
+                : usable.Count == 0 ? "a legenda em português do vídeo está num formato que não sei manter (" + full[0].Codec + ")"
+                : null;
+            return usable
+                .OrderByDescending(s => BrazilianTag.IsMatch(s.Language + " " + s.Title))
+                .ThenByDescending(s => TextSubtitleCodecs.Contains(s.Codec))
+                .ThenBy(s => s.HearingImpaired || HearingImpairedTag.IsMatch(s.Title))
+                .ThenByDescending(s => s.Default)
+                .ThenBy(s => s.Index)
+                .FirstOrDefault();
+        }
+
+        // By the language tag; an untagged track counts when its title says Portuguese.
+        static bool IsPortuguese(StreamInfo s)
+        {
+            if (PortugueseLanguages.Contains(s.Language)) return true;
+            return (s.Language.Length == 0 || s.Language == "und") && PortugueseTag.IsMatch(s.Title);
+        }
+
+        // For the log: "faixa 3, subrip, "Português (Brasil)"".
+        static string Describe(StreamInfo s)
+        {
+            string text = "faixa " + s.Index.ToString(CultureInfo.InvariantCulture) + ", " + s.Codec;
+            return s.Title.Length > 0 ? text + ", \"" + s.Title + "\"" : text;
+        }
+
+        void LogHeader(Job job, string root)
+        {
+            if (job.HeaderLogged) return;
+            job.HeaderLogged = true;
+            reporter.Log("");
+            reporter.Log("▶ " + Relative(root, job.Video));
+        }
+
+        // Progress for one stage, mapped onto [from, to] of the video's progress.
+        Action<double> Stage(int index, int count, string file, string stage, double from, double to)
+        {
+            reporter.Progress(index, count, file, stage, from);
+            return f => reporter.Progress(index, count, file, stage, from + f * (to - from));
+        }
+
+        // srt is an .srt to add; without it, embedded is the video's own subtitle to keep.
+        List<string> BuildArgs(string video, string ext, string srt, StreamInfo embedded, MediaInfo source, string outExt, string temp, List<string> notes)
         {
             var args = new List<string>();
             if (ext == ".avi") args.AddRange(new[] { "-fflags", "+genpts" });
-            args.AddRange(new[] { "-i", video, "-i", srt, "-map", "0:V", "-map", "0:a?" });
+            args.AddRange(new[] { "-i", video });
+            if (srt != null) args.AddRange(new[] { "-i", srt });
+            args.AddRange(new[] { "-map", "0:V", "-map", "0:a?" });
             if (outExt == ".mkv") args.AddRange(new[] { "-map", "0:t?" });
-            args.AddRange(new[] { "-map", "1:0", "-c", "copy" });
+            string subtitle = srt != null ? "1:0" : "0:" + embedded.Index.ToString(CultureInfo.InvariantCulture);
+            args.AddRange(new[] { "-map", subtitle, "-c", "copy" });
 
             List<StreamInfo> audio = source.Of("audio");
             if (options.ConvertAudio)
@@ -488,9 +625,10 @@ namespace LegendaTV
                 }
             }
 
+            bool text = srt != null || TextSubtitleCodecs.Contains(embedded.Codec);
             args.AddRange(new[]
             {
-                "-c:s", outExt == ".mkv" ? "srt" : "mov_text",
+                "-c:s", !text ? "copy" : outExt == ".mkv" ? "srt" : "mov_text",
                 "-metadata:s:s:0", "language=por",
                 "-metadata:s:s:0", "title=" + SubtitleTitle,
                 "-disposition:s:0", "default",
@@ -503,7 +641,8 @@ namespace LegendaTV
             return args;
         }
 
-        string Verify(MediaInfo source, string temp, bool keepsAttachments, int expectedCues, double lastCue, string check, Action<double> progress)
+        // expected: cues of the subtitle as ffmpeg reads it, or packets for an image subtitle.
+        string Verify(MediaInfo source, string temp, bool keepsAttachments, bool image, long expected, double lastCue, string check, Action<double> progress)
         {
             MediaInfo output = Probe(temp);
             if (output.Of("video").Count != source.Of("video").Count) return "faltou vídeo";
@@ -515,21 +654,44 @@ namespace LegendaTV
                 && (output.Duration < source.Duration - 2 || output.Duration > Math.Max(source.Duration, lastCue) + 2))
                 return "a duração mudou";
 
-            string embedded = ExtractSubtitle(temp, check, output.Duration, progress);
+            if (image)
+            {
+                long packets = CountPackets(temp, "s:0");
+                if (packets < 0) return cancelled ? null : "não consegui ler a legenda gravada";
+                return packets == expected ? null : string.Format("{0} de {1} pacotes da legenda", packets, expected);
+            }
+            string embedded = ExtractSubtitle(temp, "0:s:0", check, output.Duration, progress);
             if (embedded == null) return cancelled ? null : "não consegui ler a legenda gravada";
             int got = Cue.Matches(embedded).Count;
-            if (got != expectedCues) return string.Format("{0} de {1} falas", got, expectedCues);
+            if (got != expected) return string.Format("{0} de {1} falas", got, expected);
             if (embedded.IndexOf('�') >= 0) return "acentos corrompidos";
             return null;
         }
 
-        // The first subtitle of input as ffmpeg sees it, as SRT text; null if ffmpeg fails.
-        string ExtractSubtitle(string input, string check, double duration, Action<double> progress)
+        // One subtitle stream of input (map, e.g. 0:s:0) as SRT text, as ffmpeg sees it; null if ffmpeg fails.
+        string ExtractSubtitle(string input, string map, string check, double duration, Action<double> progress)
         {
             var errors = new List<string>();
-            int code = RunFfmpeg(new List<string> { "-i", input, "-map", "0:s:0", "-f", "srt", check }, duration, progress, errors);
+            int code = RunFfmpeg(new List<string> { "-i", input, "-map", map, "-f", "srt", check }, duration, progress, errors);
             if (code != 0 || !File.Exists(check)) return null;
             return File.ReadAllText(check, Encoding.UTF8);
+        }
+
+        // Packets of one stream (an ffprobe stream specifier), reading the whole file; -1 if ffprobe fails.
+        // Image subtitles cannot be compared as text, so their packets are counted instead.
+        long CountPackets(string file, string stream)
+        {
+            long packets = -1;
+            int code = RunProcess(ffprobe, new List<string>
+            {
+                "-v", "error", "-select_streams", stream, "-count_packets",
+                "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", file,
+            }, line =>
+            {
+                long n;
+                if (long.TryParse(line.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) packets = n;
+            }, line => { });
+            return code == 0 ? packets : -1;
         }
 
         void WarnIfTooBigForFat32(string file)
@@ -545,7 +707,8 @@ namespace LegendaTV
             int code = RunProcess(ffprobe, new List<string>
             {
                 "-v", "error",
-                "-show_entries", "format=duration:stream=codec_type,codec_name,channels:stream_tags=language:stream_disposition=default,attached_pic",
+                "-show_entries", "format=duration:stream=index,codec_type,codec_name,channels:stream_tags=language,title"
+                    + ":stream_disposition=default,forced,hearing_impaired,attached_pic",
                 "-of", "compact=p=1:nk=0",
                 file,
             }, line => ParseProbeLine(line, info), line => errors.Add(line));
@@ -555,7 +718,7 @@ namespace LegendaTV
 
         static void ParseProbeLine(string line, MediaInfo info)
         {
-            string[] parts = line.Split('|');
+            string[] parts = SplitCompact(line);
             if (parts[0] == "format")
             {
                 foreach (KeyValuePair<string, string> kv in Pairs(parts))
@@ -572,16 +735,48 @@ namespace LegendaTV
                 {
                     switch (kv.Key)
                     {
+                        case "index": int.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out stream.Index); break;
                         case "codec_type": stream.Type = kv.Value; break;
                         case "codec_name": stream.Codec = kv.Value; break;
                         case "channels": int.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out stream.Channels); break;
                         case "tag:language": stream.Language = kv.Value.ToLowerInvariant(); break;
+                        case "tag:title": stream.Title = kv.Value; break;
                         case "disposition:default": stream.Default = kv.Value == "1"; break;
+                        case "disposition:forced": stream.Forced = kv.Value == "1"; break;
+                        case "disposition:hearing_impaired": stream.HearingImpaired = kv.Value == "1"; break;
                         case "disposition:attached_pic": stream.AttachedPic = kv.Value == "1"; break;
                     }
                 }
                 info.Streams.Add(stream);
             }
+        }
+
+        // A line of ffprobe's compact output split on '|', undoing its C-style escapes
+        // (a track title may contain '|' or '\').
+        static string[] SplitCompact(string line)
+        {
+            var parts = new List<string>();
+            var current = new StringBuilder();
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (c == '\\' && i + 1 < line.Length)
+                {
+                    char next = line[++i];
+                    current.Append(next == 'n' ? '\n' : next == 't' ? '\t' : next == 'r' ? '\r' : next);
+                }
+                else if (c == '|')
+                {
+                    parts.Add(current.ToString());
+                    current.Clear();
+                }
+                else
+                {
+                    current.Append(c);
+                }
+            }
+            parts.Add(current.ToString());
+            return parts.ToArray();
         }
 
         static IEnumerable<KeyValuePair<string, string>> Pairs(string[] parts)
