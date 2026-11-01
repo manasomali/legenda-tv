@@ -1,0 +1,767 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace LegendaTV
+{
+    sealed class Options
+    {
+        public bool ForceMkv;
+        public bool ConvertAudio;
+    }
+
+    interface IReporter
+    {
+        void Log(string line);
+        // fraction is how far the current video is (0 to 1) across all its stages, so it only grows.
+        void Progress(int index, int count, string file, string stage, double fraction);
+    }
+
+    sealed class Summary
+    {
+        public int Done;
+        public int AlreadyReady;
+        public int Missing;
+        public int Failed;
+        public bool Cancelled;
+    }
+
+    sealed class StreamInfo
+    {
+        public string Type = "";
+        public string Codec = "";
+        public string Language = "";
+        public int Channels;
+        public bool Default;
+        public bool AttachedPic;
+    }
+
+    sealed class MediaInfo
+    {
+        public readonly List<StreamInfo> Streams = new List<StreamInfo>();
+        public double Duration;
+
+        // Cover art shows up as a video stream; it is never what we mean by "video".
+        public List<StreamInfo> Of(string type)
+        {
+            return Streams.Where(s => s.Type == type && !s.AttachedPic).ToList();
+        }
+    }
+
+    sealed class Job
+    {
+        public string Video;
+        public string Subtitle;
+    }
+
+    // A failure that only concerns one file: it is logged and the next file goes on.
+    sealed class FileProblem : Exception
+    {
+        public FileProblem(string message) : base(message) { }
+    }
+
+    // Makes each video's .srt its only subtitle track. Video and audio are stream-copied
+    // (audio is re-encoded to AC3 only when asked), the result is checked, and only then
+    // does it replace the original.
+    sealed class Processor
+    {
+        enum Result { Done, AlreadyReady, Cancelled }
+
+        const string TempMarker = ".legendatv-tmp";
+        const string SubtitleTitle = "Português (Brasil)";
+        const long Fat32Limit = 4L * 1024 * 1024 * 1024 - 1;
+        const long MaxSubtitleBytes = 20L * 1024 * 1024;
+        const long SpaceMargin = 512L * 1024 * 1024;
+        // Share of a video's progress for writing; checking reads the new file back and takes the rest.
+        const double WriteShare = 0.7;
+
+        static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".avi" };
+        static readonly HashSet<string> TvAudioCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "aac", "ac3", "mp3", "mp2" };
+        static readonly Regex SeasonEpisode = new Regex(@"(?<![a-z])s(\d{1,2})[ ._-]*e(\d{1,3})(?!\d)", RegexOptions.IgnoreCase);
+        static readonly Regex CrossEpisode = new Regex(@"(?<!\d)(\d{1,2})x(\d{2})(?!\d)", RegexOptions.IgnoreCase);
+        static readonly Regex PortugueseTag = new Regex(@"(?:^|[ ._\-\[(])(?:pt[-_ ]?br|ptbr|pob|pt|por|portugu\w*|brazilian|brasil|brazil)(?:$|[ ._\-\])])", RegexOptions.IgnoreCase);
+        static readonly Regex SampleTag = new Regex(@"(?:^|[ ._\-\[(])sample(?:$|[ ._\-\])])", RegexOptions.IgnoreCase);
+        static readonly Regex Cue = new Regex(@"^[ \t]*\d+:\d{2}:\d{2}[,.]\d{1,3}[ \t]*-->[ \t]*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})", RegexOptions.Multiline);
+        static readonly Encoding Utf8 = new UTF8Encoding(false);
+        static readonly CultureInfo PtBr = CultureInfo.GetCultureInfo("pt-BR");
+
+        readonly string ffmpeg;
+        readonly string ffprobe;
+        readonly Options options;
+        readonly IReporter reporter;
+        readonly object processLock = new object();
+        Process running;
+        volatile bool cancelled;
+
+        public Processor(string ffmpeg, string ffprobe, Options options, IReporter reporter)
+        {
+            this.ffmpeg = ffmpeg;
+            this.ffprobe = ffprobe;
+            this.options = options;
+            this.reporter = reporter;
+        }
+
+        // Next to LegendaTV.exe first, then on PATH.
+        public static string FindTool(string name)
+        {
+            string file = name + ".exe";
+            string local = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, file);
+            if (File.Exists(local)) return local;
+            string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string dir in path.Split(Path.PathSeparator))
+            {
+                try
+                {
+                    string candidate = Path.Combine(dir.Trim().Trim('"'), file);
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch (ArgumentException)
+                {
+                    // Malformed PATH entry.
+                }
+            }
+            return null;
+        }
+
+        public void Cancel()
+        {
+            cancelled = true;
+            lock (processLock)
+            {
+                if (running == null) return;
+                try
+                {
+                    running.Kill();
+                }
+                catch (InvalidOperationException)
+                {
+                    // Already exited.
+                }
+                catch (System.ComponentModel.Win32Exception)
+                {
+                    // Exiting right now.
+                }
+            }
+        }
+
+        public Summary Run(string root)
+        {
+            var summary = new Summary();
+            reporter.Log("Procurando vídeos em " + root);
+            List<Job> jobs = FindJobs(root, summary);
+            reporter.Log(string.Format("{0} vídeo(s) com legenda para processar.", jobs.Count));
+
+            for (int i = 0; i < jobs.Count && !cancelled; i++)
+            {
+                try
+                {
+                    switch (ProcessOne(jobs[i], i, jobs.Count, root))
+                    {
+                        case Result.Done: summary.Done++; break;
+                        case Result.AlreadyReady: summary.AlreadyReady++; break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (cancelled) break;
+                    summary.Failed++;
+                    reporter.Log("  ✖ " + (ex is FileProblem ? ex.Message : "erro: " + ex.Message));
+                }
+            }
+
+            summary.Cancelled = cancelled;
+            reporter.Log("");
+            reporter.Log(cancelled ? "Cancelado. O arquivo em andamento ficou como estava." : "Concluído.");
+            reporter.Log(string.Format("Prontos agora: {0} · Já estavam prontos: {1} · Sem legenda: {2} · Com problema: {3}",
+                summary.Done, summary.AlreadyReady, summary.Missing, summary.Failed));
+            return summary;
+        }
+
+        List<Job> FindJobs(string root, Summary summary)
+        {
+            var jobs = new List<Job>();
+            foreach (string dir in Directories(root))
+            {
+                if (cancelled) break;
+                string[] files;
+                try
+                {
+                    files = Directory.GetFiles(dir);
+                }
+                catch (IOException)
+                {
+                    continue;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    continue;
+                }
+                List<string> videos = files.Where(IsVideo).OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
+                if (videos.Count == 0) continue;
+                List<string> subtitles = files.Where(f => Path.GetExtension(f).Equals(".srt", StringComparison.OrdinalIgnoreCase)).ToList();
+                foreach (string video in videos)
+                {
+                    string reason;
+                    string subtitle = MatchSubtitle(video, videos, subtitles, out reason);
+                    if (subtitle != null)
+                    {
+                        jobs.Add(new Job { Video = video, Subtitle = subtitle });
+                    }
+                    else
+                    {
+                        summary.Missing++;
+                        reporter.Log("• " + Relative(root, video) + ": " + reason + ", ignorado");
+                    }
+                }
+            }
+            return jobs;
+        }
+
+        // Skips hidden/system folders ($RECYCLE.BIN, System Volume Information) and junctions.
+        static IEnumerable<string> Directories(string root)
+        {
+            var pending = new Stack<string>();
+            pending.Push(root);
+            while (pending.Count > 0)
+            {
+                string dir = pending.Pop();
+                yield return dir;
+                string[] children;
+                try
+                {
+                    children = Directory.GetDirectories(dir);
+                }
+                catch (IOException)
+                {
+                    continue;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    continue;
+                }
+                foreach (string child in children.OrderByDescending(c => c, StringComparer.OrdinalIgnoreCase))
+                {
+                    FileAttributes attributes;
+                    try
+                    {
+                        attributes = File.GetAttributes(child);
+                    }
+                    catch (IOException)
+                    {
+                        continue;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        continue;
+                    }
+                    if ((attributes & (FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint)) != 0) continue;
+                    pending.Push(child);
+                }
+            }
+        }
+
+        static bool IsVideo(string file)
+        {
+            string name = Path.GetFileNameWithoutExtension(file);
+            return VideoExtensions.Contains(Path.GetExtension(file).ToLowerInvariant())
+                && name.IndexOf(TempMarker, StringComparison.OrdinalIgnoreCase) < 0
+                && !SampleTag.IsMatch(name);
+        }
+
+        // In order: video.pt-BR.srt (or another Portuguese tag), video.srt, the same episode
+        // code (S01E02 / 1x02), and finally the only .srt of a folder with a single video.
+        static string MatchSubtitle(string video, List<string> videos, List<string> subtitles, out string reason)
+        {
+            reason = null;
+            if (subtitles.Count == 0)
+            {
+                reason = "nenhum .srt na pasta";
+                return null;
+            }
+
+            string name = Path.GetFileNameWithoutExtension(video);
+            List<string> tagged = subtitles.Where(s =>
+            {
+                string n = Path.GetFileNameWithoutExtension(s);
+                return n.Length > name.Length
+                    && n.StartsWith(name + ".", StringComparison.OrdinalIgnoreCase)
+                    && PortugueseTag.IsMatch(n.Substring(name.Length));
+            }).ToList();
+            if (tagged.Count == 1) return tagged[0];
+
+            string exact = subtitles.FirstOrDefault(s => Path.GetFileNameWithoutExtension(s).Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (exact != null) return exact;
+            if (tagged.Count > 1)
+            {
+                reason = "mais de um .srt em português com o nome do vídeo";
+                return null;
+            }
+
+            string episode = EpisodeKey(name);
+            if (episode != null)
+            {
+                List<string> same = subtitles.Where(s => EpisodeKey(Path.GetFileNameWithoutExtension(s)) == episode).ToList();
+                if (same.Count == 1) return same[0];
+                if (same.Count > 1)
+                {
+                    List<string> portuguese = same.Where(s => PortugueseTag.IsMatch(Path.GetFileNameWithoutExtension(s))).ToList();
+                    if (portuguese.Count == 1) return portuguese[0];
+                    reason = "mais de um .srt para o mesmo episódio";
+                    return null;
+                }
+            }
+
+            if (videos.Count == 1 && subtitles.Count == 1)
+            {
+                string other = EpisodeKey(Path.GetFileNameWithoutExtension(subtitles[0]));
+                if (episode == null || other == null || other == episode) return subtitles[0];
+            }
+            reason = "nenhum .srt com o mesmo nome ou episódio";
+            return null;
+        }
+
+        static string EpisodeKey(string name)
+        {
+            Match m = SeasonEpisode.Match(name);
+            if (!m.Success) m = CrossEpisode.Match(name);
+            if (!m.Success) return null;
+            return int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) + "x"
+                + int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+        }
+
+        Result ProcessOne(Job job, int index, int count, string root)
+        {
+            string video = job.Video;
+            string name = Path.GetFileName(video);
+            string ext = Path.GetExtension(video).ToLowerInvariant();
+            string outExt = options.ForceMkv || ext == ".avi" ? ".mkv" : ext;
+            string final = Path.ChangeExtension(video, outExt);
+            bool sameFile = string.Equals(final, video, StringComparison.OrdinalIgnoreCase);
+            string temp = Path.Combine(Path.GetDirectoryName(video), Path.GetFileNameWithoutExtension(video) + TempMarker + outExt);
+
+            reporter.Log("");
+            reporter.Log("▶ " + Relative(root, video));
+            reporter.Log("  legenda: " + Path.GetFileName(job.Subtitle));
+            reporter.Progress(index, count, name, "Analisando", 0);
+
+            MediaInfo source = Probe(video);
+            if (source.Of("video").Count == 0) throw new FileProblem("não encontrei imagem neste arquivo");
+            if (sameFile && IsReady(source, video, job.Subtitle))
+            {
+                reporter.Log("  ✔ já estava pronto");
+                WarnIfTooBigForFat32(video);
+                return Result.AlreadyReady;
+            }
+            if (!sameFile && File.Exists(final))
+                throw new FileProblem("já existe " + Path.GetFileName(final) + "; apague ou renomeie um dos dois");
+
+            long size = new FileInfo(video).Length;
+            long free = FreeSpace(video);
+            if (free >= 0 && free < size + SpaceMargin)
+                throw new FileProblem("falta espaço no disco: precisa de uns " + FormatSize(size + SpaceMargin) + " livres");
+
+            string encoding;
+            string text = ReadSubtitle(job.Subtitle, out encoding);
+            MatchCollection cues = Cue.Matches(text);
+            if (cues.Count == 0) throw new FileProblem("o .srt não tem nenhuma fala reconhecível");
+            double lastCue = cues.Cast<Match>().Max(m => CueEnd(m));
+            reporter.Log(string.Format("  {0} falas, texto em {1}", cues.Count, encoding));
+
+            // ffmpeg gets the subtitle already converted to UTF-8, whatever the original encoding.
+            string work = Path.Combine(Path.GetTempPath(), "legendatv-" + Guid.NewGuid().ToString("N"));
+            string srt = work + ".srt";
+            string check = work + ".check.srt";
+            bool keepTemp = false;
+            try
+            {
+                File.WriteAllText(srt, text, Utf8);
+                string parsed = ExtractSubtitle(srt, check, 0, null);
+                if (cancelled) return Result.Cancelled;
+                if (parsed == null) throw new FileProblem("o ffmpeg não conseguiu ler o .srt");
+                int expected = Cue.Matches(parsed).Count;
+
+                TryDelete(temp); // leftover from an interrupted run
+                var notes = new List<string>();
+                var errors = new List<string>();
+                int code = RunFfmpeg(BuildArgs(video, ext, srt, source, outExt, temp, notes), source.Duration,
+                    f => reporter.Progress(index, count, name, "Gravando", f * WriteShare), errors);
+                if (cancelled) return Result.Cancelled;
+                if (code != 0) throw new FileProblem("o ffmpeg falhou: " + LastLines(errors, code));
+
+                reporter.Progress(index, count, name, "Conferindo", WriteShare);
+                string problem = Verify(source, temp, outExt == ".mkv" && ext == ".mkv", expected, lastCue, check,
+                    f => reporter.Progress(index, count, name, "Conferindo", WriteShare + f * (1 - WriteShare)));
+                if (cancelled) return Result.Cancelled;
+                if (problem != null) throw new FileProblem("a conferência falhou (" + problem + "); o original não foi alterado");
+
+                if (sameFile)
+                {
+                    try
+                    {
+                        File.Delete(video);
+                    }
+                    catch (IOException)
+                    {
+                        throw new FileProblem("não consegui substituir o arquivo; ele está aberto em algum programa?");
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        throw new FileProblem("não consegui substituir o arquivo; ele está aberto ou é somente leitura?");
+                    }
+                    // From here the temporary file is the only copy, so it must survive any failure.
+                    keepTemp = true;
+                    try
+                    {
+                        File.Move(temp, final);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new FileProblem("o arquivo novo ficou em " + temp + " e precisa ser renomeado (" + ex.Message + ")");
+                    }
+                    keepTemp = false;
+                }
+                else
+                {
+                    File.Move(temp, final);
+                    try
+                    {
+                        File.Delete(video);
+                    }
+                    catch (IOException)
+                    {
+                        reporter.Log("  ⚠ não consegui apagar o original " + name + " (está aberto em algum programa?)");
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        reporter.Log("  ⚠ não consegui apagar o original " + name + " (está aberto ou é somente leitura?)");
+                    }
+                    reporter.Log("  agora é " + Path.GetFileName(final));
+                }
+
+                int removed = source.Of("subtitle").Count;
+                if (removed > 0) reporter.Log(string.Format("  legendas antigas removidas: {0}", removed));
+                foreach (string note in notes) reporter.Log("  " + note);
+                reporter.Log("  ✔ pronto (" + FormatSize(new FileInfo(final).Length) + ")");
+                WarnIfTooBigForFat32(final);
+                return Result.Done;
+            }
+            finally
+            {
+                if (!keepTemp) TryDelete(temp);
+                TryDelete(srt);
+                TryDelete(check);
+            }
+        }
+
+        // Already has exactly one Portuguese subtitle, written after the .srt last changed.
+        bool IsReady(MediaInfo info, string video, string subtitle)
+        {
+            List<StreamInfo> subtitles = info.Of("subtitle");
+            if (subtitles.Count != 1 || subtitles[0].Language != "por") return false;
+            if (options.ConvertAudio && info.Of("audio").Any(a => !TvAudioCodecs.Contains(a.Codec))) return false;
+            return File.GetLastWriteTimeUtc(subtitle) <= File.GetLastWriteTimeUtc(video);
+        }
+
+        List<string> BuildArgs(string video, string ext, string srt, MediaInfo source, string outExt, string temp, List<string> notes)
+        {
+            var args = new List<string>();
+            if (ext == ".avi") args.AddRange(new[] { "-fflags", "+genpts" });
+            args.AddRange(new[] { "-i", video, "-i", srt, "-map", "0:V", "-map", "0:a?" });
+            if (outExt == ".mkv") args.AddRange(new[] { "-map", "0:t?" });
+            args.AddRange(new[] { "-map", "1:0", "-c", "copy" });
+
+            List<StreamInfo> audio = source.Of("audio");
+            if (options.ConvertAudio)
+            {
+                for (int i = 0; i < audio.Count; i++)
+                {
+                    if (TvAudioCodecs.Contains(audio[i].Codec)) continue;
+                    string n = i.ToString(CultureInfo.InvariantCulture);
+                    args.AddRange(new[] { "-c:a:" + n, "ac3", "-b:a:" + n, audio[i].Channels > 2 ? "640k" : "192k" });
+                    if (audio[i].Channels > 6) args.AddRange(new[] { "-ac:a:" + n, "6" });
+                    notes.Add(string.Format("áudio {0}: {1} → ac3", i + 1, audio[i].Codec));
+                }
+            }
+
+            args.AddRange(new[]
+            {
+                "-c:s", outExt == ".mkv" ? "srt" : "mov_text",
+                "-metadata:s:s:0", "language=por",
+                "-metadata:s:s:0", "title=" + SubtitleTitle,
+                "-disposition:s:0", "default",
+            });
+            // Some TVs skip a track that is not flagged default, so make sure each kind has one.
+            if (!source.Of("video").Any(s => s.Default)) args.AddRange(new[] { "-disposition:v:0", "default" });
+            if (audio.Count > 0 && !audio.Any(s => s.Default)) args.AddRange(new[] { "-disposition:a:0", "default" });
+            if (outExt != ".mkv") args.AddRange(new[] { "-movflags", "+faststart" });
+            args.Add(temp);
+            return args;
+        }
+
+        string Verify(MediaInfo source, string temp, bool keepsAttachments, int expectedCues, double lastCue, string check, Action<double> progress)
+        {
+            MediaInfo output = Probe(temp);
+            if (output.Of("video").Count != source.Of("video").Count) return "faltou vídeo";
+            if (output.Of("audio").Count != source.Of("audio").Count) return "faltou áudio";
+            if (keepsAttachments && output.Of("attachment").Count != source.Of("attachment").Count) return "faltou anexo";
+            List<StreamInfo> subtitles = output.Of("subtitle");
+            if (subtitles.Count != 1 || subtitles[0].Language != "por") return "a legenda nova não é a única";
+            if (source.Duration > 0
+                && (output.Duration < source.Duration - 2 || output.Duration > Math.Max(source.Duration, lastCue) + 2))
+                return "a duração mudou";
+
+            string embedded = ExtractSubtitle(temp, check, output.Duration, progress);
+            if (embedded == null) return cancelled ? null : "não consegui ler a legenda gravada";
+            int got = Cue.Matches(embedded).Count;
+            if (got != expectedCues) return string.Format("{0} de {1} falas", got, expectedCues);
+            if (embedded.IndexOf('�') >= 0) return "acentos corrompidos";
+            return null;
+        }
+
+        // The first subtitle of input as ffmpeg sees it, as SRT text; null if ffmpeg fails.
+        string ExtractSubtitle(string input, string check, double duration, Action<double> progress)
+        {
+            var errors = new List<string>();
+            int code = RunFfmpeg(new List<string> { "-i", input, "-map", "0:s:0", "-f", "srt", check }, duration, progress, errors);
+            if (code != 0 || !File.Exists(check)) return null;
+            return File.ReadAllText(check, Encoding.UTF8);
+        }
+
+        void WarnIfTooBigForFat32(string file)
+        {
+            if (new FileInfo(file).Length > Fat32Limit)
+                reporter.Log("  ⚠ tem mais de 4 GB: não cabe em pendrive FAT32. Use um pendrive em exFAT ou NTFS, se a TV aceitar.");
+        }
+
+        MediaInfo Probe(string file)
+        {
+            var info = new MediaInfo();
+            var errors = new List<string>();
+            int code = RunProcess(ffprobe, new List<string>
+            {
+                "-v", "error",
+                "-show_entries", "format=duration:stream=codec_type,codec_name,channels:stream_tags=language:stream_disposition=default,attached_pic",
+                "-of", "compact=p=1:nk=0",
+                file,
+            }, line => ParseProbeLine(line, info), line => errors.Add(line));
+            if (code != 0) throw new FileProblem("não consegui ler o vídeo: " + LastLines(errors, code));
+            return info;
+        }
+
+        static void ParseProbeLine(string line, MediaInfo info)
+        {
+            string[] parts = line.Split('|');
+            if (parts[0] == "format")
+            {
+                foreach (KeyValuePair<string, string> kv in Pairs(parts))
+                {
+                    double duration;
+                    if (kv.Key == "duration" && double.TryParse(kv.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out duration))
+                        info.Duration = duration;
+                }
+            }
+            else if (parts[0] == "stream")
+            {
+                var stream = new StreamInfo();
+                foreach (KeyValuePair<string, string> kv in Pairs(parts))
+                {
+                    switch (kv.Key)
+                    {
+                        case "codec_type": stream.Type = kv.Value; break;
+                        case "codec_name": stream.Codec = kv.Value; break;
+                        case "channels": int.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out stream.Channels); break;
+                        case "tag:language": stream.Language = kv.Value.ToLowerInvariant(); break;
+                        case "disposition:default": stream.Default = kv.Value == "1"; break;
+                        case "disposition:attached_pic": stream.AttachedPic = kv.Value == "1"; break;
+                    }
+                }
+                info.Streams.Add(stream);
+            }
+        }
+
+        static IEnumerable<KeyValuePair<string, string>> Pairs(string[] parts)
+        {
+            for (int i = 1; i < parts.Length; i++)
+            {
+                int eq = parts[i].IndexOf('=');
+                if (eq > 0) yield return new KeyValuePair<string, string>(parts[i].Substring(0, eq), parts[i].Substring(eq + 1));
+            }
+        }
+
+        int RunFfmpeg(List<string> args, double duration, Action<double> progress, List<string> errors)
+        {
+            var all = new List<string> { "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y" };
+            all.AddRange(args);
+            return RunProcess(ffmpeg, all, line =>
+            {
+                if (progress == null || duration <= 0) return;
+                int eq = line.IndexOf('=');
+                if (eq < 0) return;
+                string key = line.Substring(0, eq);
+                long micros;
+                if ((key == "out_time_us" || key == "out_time_ms")
+                    && long.TryParse(line.Substring(eq + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out micros))
+                    progress(Math.Max(0, Math.Min(1, micros / 1e6 / duration)));
+            }, line => errors.Add(line));
+        }
+
+        int RunProcess(string exe, List<string> args, Action<string> onOutput, Action<string> onError)
+        {
+            var info = new ProcessStartInfo(exe, string.Join(" ", args.Select(Quote)))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Utf8,
+                StandardErrorEncoding = Utf8,
+            };
+            using (var process = new Process { StartInfo = info })
+            {
+                process.OutputDataReceived += (s, e) => { if (e.Data != null) onOutput(e.Data); };
+                process.ErrorDataReceived += (s, e) => { if (e.Data != null) onError(e.Data); };
+                lock (processLock)
+                {
+                    if (cancelled) return -1;
+                    process.Start();
+                    running = process;
+                }
+                try
+                {
+                    process.BeginOutputReadLine();
+                    process.BeginErrorReadLine();
+                    process.WaitForExit();
+                }
+                finally
+                {
+                    lock (processLock) running = null;
+                }
+                return process.ExitCode;
+            }
+        }
+
+        // Windows command-line quoting (CommandLineToArgvW rules).
+        static string Quote(string arg)
+        {
+            if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\t', '"' }) < 0) return arg;
+            var sb = new StringBuilder("\"");
+            int backslashes = 0;
+            foreach (char c in arg)
+            {
+                if (c == '\\')
+                {
+                    backslashes++;
+                    continue;
+                }
+                sb.Append('\\', c == '"' ? backslashes * 2 + 1 : backslashes);
+                backslashes = 0;
+                sb.Append(c);
+            }
+            sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        // UTF-8/UTF-16 by BOM, then strict UTF-8, else Windows-1252 (the usual for Brazilian .srt).
+        static string ReadSubtitle(string path, out string encoding)
+        {
+            if (new FileInfo(path).Length > MaxSubtitleBytes) throw new FileProblem("o .srt é grande demais para ser uma legenda");
+            byte[] raw = File.ReadAllBytes(path);
+            if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+            {
+                encoding = "UTF-8";
+                return Encoding.UTF8.GetString(raw, 3, raw.Length - 3);
+            }
+            if (raw.Length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE)
+            {
+                encoding = "UTF-16";
+                return Encoding.Unicode.GetString(raw, 2, raw.Length - 2);
+            }
+            if (raw.Length >= 2 && raw[0] == 0xFE && raw[1] == 0xFF)
+            {
+                encoding = "UTF-16";
+                return Encoding.BigEndianUnicode.GetString(raw, 2, raw.Length - 2);
+            }
+            try
+            {
+                string text = new UTF8Encoding(false, true).GetString(raw);
+                encoding = "UTF-8";
+                return text;
+            }
+            catch (DecoderFallbackException)
+            {
+                encoding = "Windows-1252";
+                return Encoding.GetEncoding(1252).GetString(raw);
+            }
+        }
+
+        static double CueEnd(Match m)
+        {
+            string fraction = m.Groups[4].Value;
+            return int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) * 3600
+                + int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture) * 60
+                + int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture)
+                + int.Parse(fraction, CultureInfo.InvariantCulture) / Math.Pow(10, fraction.Length);
+        }
+
+        static string LastLines(List<string> lines, int code)
+        {
+            List<string> useful = lines.Where(l => l.Trim().Length > 0).ToList();
+            if (useful.Count == 0) return "código " + code;
+            return string.Join(" | ", useful.Skip(Math.Max(0, useful.Count - 3)));
+        }
+
+        static long FreeSpace(string path)
+        {
+            try
+            {
+                return new DriveInfo(Path.GetPathRoot(path)).AvailableFreeSpace;
+            }
+            catch (ArgumentException)
+            {
+                return -1; // network path
+            }
+            catch (IOException)
+            {
+                return -1;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return -1;
+            }
+        }
+
+        static string FormatSize(long bytes)
+        {
+            if (bytes >= 1L << 30) return (bytes / (double)(1L << 30)).ToString("0.0", PtBr) + " GB";
+            return (bytes / (double)(1L << 20)).ToString("0", PtBr) + " MB";
+        }
+
+        static string Relative(string root, string path)
+        {
+            string prefix = root.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? path.Substring(prefix.Length) : path;
+        }
+
+        static void TryDelete(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch (IOException)
+            {
+                // Best effort: a leftover temp file is removed on the next run.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Same as above.
+            }
+        }
+    }
+}

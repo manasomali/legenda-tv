@@ -1,0 +1,3 @@
+# Saída do build.cmd (dist\ tem o ffmpeg, com mais de 80 MB por arquivo)
+dist/
+obj/

@@ -1,0 +1,35 @@
+LegendaTV
+=========
+
+Deixa o .srt de cada vídeo como a única legenda do arquivo, para assistir na TV pelo pendrive.
+
+Como usar
+1. Abra o LegendaTV.exe (ou arraste uma pasta para cima dele).
+2. Clique no quadro "Escolha a pasta com os filmes e séries" ou arraste a pasta para a janela.
+   As subpastas também entram.
+3. Clique em Processar. Enquanto ele trabalha, o botão vira Cancelar.
+4. No fim, os quadros mostram quantos vídeos ficaram prontos, quantos já estavam,
+   quantos não têm .srt e quantos tiveram problema. O registro embaixo conta o que houve com cada um.
+
+A janela segue o tema do Windows (claro ou escuro).
+
+O que ele faz em cada vídeo (.mkv, .mp4, .m4v, .avi)
+- Acha o .srt: com o mesmo nome do vídeo (ou nome.pt-BR.srt), do mesmo episódio (S01E02)
+  ou, se a pasta tem só um vídeo e um .srt, esse.
+- Coloca o .srt como a faixa de legenda "Português (Brasil)", ligada por padrão, e tira as outras legendas.
+- Não grava a legenda na imagem e não recodifica o vídeo: só copia, então a qualidade não muda.
+  Demora o tempo de copiar o arquivo.
+- Confere o arquivo novo antes de substituir o original. Se algo der errado, o original fica como estava.
+- Pula os vídeos que já estão prontos. Se você trocar o .srt depois, ele processa de novo.
+
+Opções (as chaves no meio da janela)
+- Salvar como .mkv (recomendado): TVs antigas costumam mostrar melhor a legenda embutida em .mkv do que em .mp4.
+- Converter o áudio para AC3: marque se a TV mostra a imagem mas fica sem som
+  (áudio E-AC3, DTS ou TrueHD). Só o áudio é convertido.
+
+Pendrive
+- Arquivos com mais de 4 GB não cabem num pendrive formatado em FAT32.
+  Formate o pendrive em exFAT ou NTFS, conforme o que a TV aceitar.
+
+Arquivos
+- LegendaTV.exe, ffmpeg.exe e ffprobe.exe precisam ficar na mesma pasta.
