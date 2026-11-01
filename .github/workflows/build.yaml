@@ -1,0 +1,89 @@
+name: build
+
+# Every push to main and every PR builds the program and keeps the .zip as an artifact.
+# A vX.Y.Z tag also publishes it as a GitHub release.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # The ffmpeg the program was tested with (gyan.dev 7.0 essentials). The package carries
+      # the build itself, checked by the Chocolatey community repository.
+      - name: Install ffmpeg
+        run: choco install ffmpeg --version=7.0.0 --no-progress -y
+
+      - name: Pick the version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::A tag de release precisa ser vX.Y.Z"
+              exit 1
+            fi
+            package="LegendaTV-$version"
+          else
+            version=0.0.0
+            package="LegendaTV-${GITHUB_SHA::7}"
+          fi
+          echo "LEGENDATV_VERSION=$version" >> "$GITHUB_ENV"
+          echo "PACKAGE=$package" >> "$GITHUB_ENV"
+
+      - name: Build
+        shell: cmd
+        run: build.cmd
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $dist = 'dist\LegendaTV'
+          foreach ($file in 'LegendaTV.exe', 'ffmpeg.exe', 'ffprobe.exe', 'LEIA-ME.txt', 'ffmpeg-LICENSE.txt', 'ffmpeg-README.txt') {
+            if (-not (Test-Path "$dist\$file")) { throw "Falta $file em $dist" }
+          }
+          $version = (Get-Item "$dist\LegendaTV.exe").VersionInfo.ProductVersion
+          if ($version -ne $env:LEGENDATV_VERSION) { throw "O .exe diz versão $version, esperava $env:LEGENDATV_VERSION" }
+          Compress-Archive -Path $dist -DestinationPath "$env:PACKAGE.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LegendaTV
+          path: ${{ env.PACKAGE }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: LegendaTV
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<'EOF'
+          Baixe o `.zip` abaixo, extraia e abra o **LegendaTV.exe** que está na pasta LegendaTV. O `ffmpeg.exe` e o `ffprobe.exe` precisam ficar na mesma pasta que ele.
+
+          Na primeira vez, o Windows pode avisar que protegeu o computador, porque o programa não é assinado. Clique em **Mais informações** e depois em **Executar assim mesmo**.
+
+          Inclui o ffmpeg 7.0 (build essentials de gyan.dev, GPL v3). A licença e o link do código-fonte estão em `ffmpeg-LICENSE.txt` e `ffmpeg-README.txt`.
+          EOF
+          gh release create "$TAG" LegendaTV-*.zip --repo "$GITHUB_REPOSITORY" --title "LegendaTV $TAG" --notes-file notes.md --generate-notes

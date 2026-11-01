@@ -15,7 +15,9 @@ O guia para quem só vai usar o programa está em [LEIA-ME.txt](LEIA-ME.txt).
 build.cmd
 ```
 
-Gera `dist\LegendaTV\` com `LegendaTV.exe`, `ffmpeg.exe`, `ffprobe.exe` e `LEIA-ME.txt`. Essa pasta é o programa completo e pode ser copiada para qualquer lugar. `dist\` e `obj\` ficam fora do git.
+Gera `dist\LegendaTV\` com `LegendaTV.exe`, `ffmpeg.exe`, `ffprobe.exe` e `LEIA-ME.txt`, além da licença e do README do ffmpeg (`ffmpeg-LICENSE.txt` e `ffmpeg-README.txt`), que vão junto porque a pasta redistribui o ffmpeg, que é GPL v3. Essa pasta é o programa completo e pode ser copiada para qualquer lugar. `dist\` e `obj\` ficam fora do git.
+
+Para gravar uma versão no `.exe` (nas propriedades do arquivo e no título da janela), defina `LEGENDATV_VERSION` no formato `X.Y.Z` antes do build. Sem ela, a versão é `0.0.0`.
 
 O build usa `/warnaserror+`, então qualquer aviso do compilador o interrompe. O código é C# 5, o que o `csc.exe` do .NET Framework aceita: sem interpolação de strings, `?.` ou `nameof`.
 
@@ -30,6 +32,20 @@ O build usa `/warnaserror+`, então qualquer aviso do compilador o interrompe. O
 | `src/FolderPicker.cs` | A janela de escolher pasta no estilo do Explorer. |
 | `src/Logo.cs`, `src/Shapes.cs` | O desenho do logo e as formas arredondadas. |
 | `tools/MakeIcon.cs` | Gera o `.ico` a partir de `src/Logo.cs` durante o build. |
+| `.github/workflows/build.yaml` | O CI: compila, empacota e publica as releases. |
+
+## CI e releases
+
+Cada push na `main` e cada pull request rodam o `build.cmd` no Windows, com o mesmo ffmpeg 7.0.0 do Chocolatey, e guardam a pasta compactada como artefato da execução.
+
+Para publicar uma versão, crie e envie uma tag `vX.Y.Z`:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+O workflow compila com essa versão, confere que o `.exe` a registra e cria a release `v1.0.0` com o `LegendaTV-1.0.0.zip` anexado. As notas da release explicam como instalar e são seguidas pela lista de mudanças gerada pelo GitHub.
 
 ## Testar
 

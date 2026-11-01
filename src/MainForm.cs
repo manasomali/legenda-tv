@@ -46,7 +46,9 @@ namespace LegendaTV
             Font iconFont = Ui.CreateIconFont(16f);
             if (iconFont != null) fonts.Add(iconFont);
 
-            Text = "LegendaTV";
+            // Builds without LEGENDATV_VERSION are 0.0.0 and show just the name.
+            string version = Application.ProductVersion;
+            Text = version == "0.0.0" ? "LegendaTV" : "LegendaTV " + version;
             Font = body;
             BackColor = theme.Background;
             ForeColor = theme.Text;
