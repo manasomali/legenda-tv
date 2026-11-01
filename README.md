@@ -1,6 +1,6 @@
 # LegendaTV
 
-Programa para Windows que deixa o `.srt` de cada vídeo como a única legenda do arquivo, para assistir na TV pelo pendrive, inclusive em TVs antigas. A legenda entra como a faixa "Português (Brasil)", ligada por padrão, e as outras legendas saem. Vídeo e áudio são copiados sem recodificar; o áudio só é convertido para AC3 se essa opção estiver ligada.
+Programa para Windows que deixa uma única legenda em português em cada vídeo, para assistir na TV pelo pendrive, inclusive em TVs antigas. A legenda vem do `.srt` ao lado do vídeo ou, se não houver `.srt`, é a legenda em português do Brasil que o vídeo já tem; forçadas e de Portugal não contam. Ela fica como a faixa "Português (Brasil)", ligada por padrão, e as outras legendas saem. Vídeo e áudio são copiados sem recodificar; o áudio só é convertido para AC3 se essa opção estiver ligada.
 
 O guia para quem só vai usar o programa está em [LEIA-ME.txt](LEIA-ME.txt).
 
@@ -25,7 +25,7 @@ O build usa `/warnaserror+`, então qualquer aviso do compilador o interrompe. O
 
 | Arquivo | O que faz |
 |---|---|
-| `src/Processor.cs` | Acha os vídeos e o `.srt` de cada um, monta o comando do ffmpeg, confere o arquivo novo e só então substitui o original. Não depende da janela. |
+| `src/Processor.cs` | Acha os vídeos e a legenda de cada um (o `.srt` ou a faixa em português do próprio vídeo), monta o comando do ffmpeg, confere o arquivo novo e só então substitui o original. Não depende da janela. |
 | `src/MainForm.cs` | A janela: layout, estados (escolher pasta, processando, concluído) e registro. |
 | `src/Controls.cs` | Controles desenhados à mão: área da pasta, chaves, botões, barra de progresso e totais. |
 | `src/Theme.cs` | Cores dos temas claro, escuro e alto contraste; escala de DPI e fontes. |

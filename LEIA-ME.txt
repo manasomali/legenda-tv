@@ -1,7 +1,8 @@
 LegendaTV
 =========
 
-Deixa o .srt de cada vídeo como a única legenda do arquivo, para assistir na TV pelo pendrive.
+Deixa uma única legenda em português em cada vídeo, ligada por padrão, para assistir na TV pelo
+pendrive: a do .srt ou, se não houver .srt, a que já vem no vídeo.
 
 Como usar
 1. Abra o LegendaTV.exe (ou arraste uma pasta para cima dele).
@@ -9,7 +10,7 @@ Como usar
    As subpastas também entram.
 3. Clique em Processar. Enquanto ele trabalha, o botão vira Cancelar.
 4. No fim, os quadros mostram quantos vídeos ficaram prontos, quantos já estavam,
-   quantos não têm .srt e quantos tiveram problema. O registro embaixo conta o que houve com cada um.
+   quantos ficaram sem legenda em português e quantos tiveram problema. O registro embaixo conta o que houve com cada um.
 
 A janela segue o tema do Windows (claro ou escuro).
 
@@ -17,6 +18,9 @@ O que ele faz em cada vídeo (.mkv, .mp4, .m4v, .avi)
 - Acha o .srt: com o mesmo nome do vídeo (ou nome.pt-BR.srt), do mesmo episódio (S01E02)
   ou, se a pasta tem só um vídeo e um .srt, esse.
 - Coloca o .srt como a faixa de legenda "Português (Brasil)", ligada por padrão, e tira as outras legendas.
+- Sem .srt: se o vídeo já tem uma legenda em português do Brasil, deixa só ela, ligada por padrão,
+  e tira as outras. Legendas forçadas e de Portugal não contam. Uma legenda em texto vira .srt
+  dentro do vídeo; uma em imagem (comum em Blu-ray) vai como está, e só cabe em .mkv.
 - Não grava a legenda na imagem e não recodifica o vídeo: só copia, então a qualidade não muda.
   Demora o tempo de copiar o arquivo.
 - Confere o arquivo novo antes de substituir o original. Se algo der errado, o original fica como estava.

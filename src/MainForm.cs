@@ -66,7 +66,7 @@ namespace LegendaTV
                 Text = "LegendaTV",
                 Font = titleFont,
                 SubtitleFont = body,
-                Subtitle = "Deixa o .srt de cada vídeo como a única legenda, pronto para assistir na TV.",
+                Subtitle = "Deixa uma única legenda em português em cada vídeo, pronta para assistir na TV.",
             };
 
             dropZone = new DropZone(theme) { Font = strongFont, DetailFont = small, IconFont = iconFont, TabIndex = 0 };
@@ -348,7 +348,7 @@ namespace LegendaTV
                 else if (summary.Failed > 0)
                     SetStatus("Concluído com problemas", string.Format("{0} vídeo(s) tiveram problema; o motivo está no registro abaixo.", summary.Failed), theme.Warning);
                 else if (summary.Done + summary.AlreadyReady == 0)
-                    SetStatus("Nenhum vídeo com legenda", "Cada vídeo precisa de um .srt na mesma pasta.", theme.Warning);
+                    SetStatus("Nenhum vídeo com legenda", "Cada vídeo precisa de um .srt na mesma pasta ou de uma legenda em português.", theme.Warning);
                 else
                     SetStatus("Concluído", "Os vídeos estão prontos para copiar para o pendrive.", theme.Success);
                 if (!summary.Cancelled) progressBar.Value = SlimProgress.Maximum;
