@@ -299,6 +299,12 @@ namespace LegendaTV
             get { return Math.Max(0, Track.Top + (Track.Height - Font.Height) / 2); }
         }
 
+        // Narrowest width that shows the whole title; the description wraps.
+        public int MinimumWidth
+        {
+            get { return TextLeft + TextRenderer.MeasureText(Text, Font, Size.Empty, TextFlags.Line).Width; }
+        }
+
         public int MeasureHeight(int width)
         {
             int bottom = TitleTop + Font.Height;

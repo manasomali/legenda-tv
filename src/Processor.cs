@@ -13,6 +13,7 @@ namespace LegendaTV
     {
         public bool ForceMkv;
         public bool ConvertAudio;
+        public bool ConvertVideo;
     }
 
     interface IReporter
@@ -38,6 +39,10 @@ namespace LegendaTV
         public string Codec = "";
         public string Language = "";
         public string Title = "";
+        public string PixelFormat = "";
+        public string Transfer = "";
+        public int Width;
+        public int Height;
         public int Channels;
         public bool Default;
         public bool Forced;
@@ -73,9 +78,9 @@ namespace LegendaTV
     }
 
     // Makes each video's .srt its only subtitle track or, without an .srt, keeps only the
-    // Portuguese subtitle the video already has. Video and audio are stream-copied (audio is
-    // re-encoded to AC3 only when asked), the result is checked, and only then does it
-    // replace the original.
+    // Portuguese subtitle the video already has. Video and audio are stream-copied (re-encoded
+    // to H.264 / AC3 only when asked and the TV may not play them), the result is checked, and
+    // only then does it replace the original.
     sealed class Processor
     {
         enum Result { Done, AlreadyReady, Missing, Cancelled }
@@ -86,12 +91,25 @@ namespace LegendaTV
         const long MaxSubtitleBytes = 20L * 1024 * 1024;
         const long SpaceMargin = 512L * 1024 * 1024;
         // Shares of a video's progress. Reading an embedded text subtitle and checking the new
-        // file each read the whole video; writing reads and writes it.
+        // file each read the whole video; writing reads and writes it, and converting the video
+        // takes far longer than either.
         const double ReadShare = 0.2;
         const double WriteShare = 0.7;
+        const double ConvertShare = 0.95;
+        // H.264 at this quality takes up to about 2.5 times the room of the same HEVC video.
+        const long ConvertedSizeFactor = 5;
+        const long ConvertedSizeDivisor = 2;
 
         static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".avi" };
         static readonly HashSet<string> TvAudioCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "aac", "ac3", "mp3", "mp2" };
+        // Video old TVs decode: 8-bit 4:2:0 H.264 (or an older MPEG codec) up to 1080p, without HDR.
+        // HEVC is the usual case of a TV that plays the sound over a black picture.
+        static readonly HashSet<string> TvVideoCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "h264", "mpeg4", "mpeg2video", "msmpeg4v3" };
+        static readonly HashSet<string> TvPixelFormats = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "yuv420p", "yuvj420p" };
+        static readonly HashSet<string> HdrTransfers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "smpte2084", "arib-std-b67" };
+        // HDR (PQ or HLG) to SDR BT.709, so the picture is not washed out on an SDR TV.
+        const string ToneMapFilter = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
+        const string FitFullHdFilter = "scale=w=1920:h=1080:force_original_aspect_ratio=decrease:force_divisible_by=2";
         // Text subtitles are rewritten as SRT (mov_text in .mp4); image ones are copied, and only fit in .mkv.
         static readonly HashSet<string> TextSubtitleCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text" };
         static readonly HashSet<string> ImageSubtitleCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle" };
@@ -400,16 +418,19 @@ namespace LegendaTV
             if (sameFile && IsReady(source, video, job.Subtitle, outExt))
             {
                 reporter.Log("  ✔ já estava pronto");
+                WarnIfVideoMayNotPlay(source);
                 WarnIfTooBigForFat32(video);
                 return Result.AlreadyReady;
             }
             if (!sameFile && File.Exists(final))
                 throw new FileProblem("já existe " + Path.GetFileName(final) + "; apague ou renomeie um dos dois");
 
+            bool convertVideo = options.ConvertVideo && source.Of("video").Any(v => !TvPlaysVideo(v));
             long size = new FileInfo(video).Length;
+            long needed = (convertVideo ? size / ConvertedSizeDivisor * ConvertedSizeFactor : size) + SpaceMargin;
             long free = FreeSpace(video);
-            if (free >= 0 && free < size + SpaceMargin)
-                throw new FileProblem("falta espaço no disco: precisa de uns " + FormatSize(size + SpaceMargin) + " livres");
+            if (free >= 0 && free < needed)
+                throw new FileProblem("falta espaço no disco: precisa de uns " + FormatSize(needed) + " livres");
 
             string work = Path.Combine(Path.GetTempPath(), "legendatv-" + Guid.NewGuid().ToString("N"));
             string srt = null;
@@ -464,13 +485,14 @@ namespace LegendaTV
                 TryDelete(temp); // leftover from an interrupted run
                 var notes = new List<string>();
                 var errors = new List<string>();
+                double writeTo = convertVideo ? ConvertShare : WriteShare;
                 int code = RunFfmpeg(BuildArgs(video, ext, srt, embedded, source, outExt, temp, notes), source.Duration,
-                    Stage(index, count, name, "Gravando", writeFrom, WriteShare), errors);
+                    Stage(index, count, name, convertVideo ? "Convertendo o vídeo" : "Gravando", writeFrom, writeTo), errors);
                 if (cancelled) return Result.Cancelled;
                 if (code != 0) throw new FileProblem("o ffmpeg falhou: " + LastLines(errors, code));
 
-                string problem = Verify(source, temp, outExt == ".mkv" && ext == ".mkv", image, expected, lastCue, check,
-                    Stage(index, count, name, "Conferindo", WriteShare, 1));
+                string problem = Verify(source, temp, outExt == ".mkv" && ext == ".mkv", convertVideo, image, expected, lastCue, check,
+                    Stage(index, count, name, "Conferindo", writeTo, 1));
                 if (cancelled) return Result.Cancelled;
                 if (problem != null) throw new FileProblem("a conferência falhou (" + problem + "); o original não foi alterado");
 
@@ -522,6 +544,7 @@ namespace LegendaTV
                 if (removed > 0) reporter.Log(string.Format("  legendas removidas: {0}", removed));
                 foreach (string note in notes) reporter.Log("  " + note);
                 reporter.Log("  ✔ pronto (" + FormatSize(new FileInfo(final).Length) + ")");
+                WarnIfVideoMayNotPlay(source);
                 WarnIfTooBigForFat32(final);
                 return Result.Done;
             }
@@ -540,6 +563,7 @@ namespace LegendaTV
             List<StreamInfo> subtitles = info.Of("subtitle");
             if (subtitles.Count != 1 || subtitles[0].Language != "por") return false;
             if (options.ConvertAudio && info.Of("audio").Any(a => !TvAudioCodecs.Contains(a.Codec))) return false;
+            if (options.ConvertVideo && info.Of("video").Any(v => !TvPlaysVideo(v))) return false;
             if (subtitle != null) return File.GetLastWriteTimeUtc(subtitle) <= File.GetLastWriteTimeUtc(video);
             StreamInfo only = subtitles[0];
             string text = outExt == ".mkv" ? "subrip" : "mov_text";
@@ -569,6 +593,32 @@ namespace LegendaTV
                 .ThenByDescending(s => s.Default)
                 .ThenBy(s => s.Index)
                 .FirstOrDefault();
+        }
+
+        static bool TvPlaysVideo(StreamInfo v)
+        {
+            return TvVideoCodecs.Contains(v.Codec) && TvPixelFormats.Contains(v.PixelFormat)
+                && v.Width <= 1920 && v.Height <= 1080 && !HdrTransfers.Contains(v.Transfer);
+        }
+
+        // For the log: "hevc 10-bit", "hevc 10-bit 3840x2160 HDR".
+        static string DescribeVideo(StreamInfo v)
+        {
+            var parts = new List<string> { v.Codec };
+            if (v.PixelFormat.Contains("p10")) parts.Add("10-bit");
+            else if (v.PixelFormat.Contains("p12")) parts.Add("12-bit");
+            if (v.Width > 1920 || v.Height > 1080)
+                parts.Add(v.Width.ToString(CultureInfo.InvariantCulture) + "x" + v.Height.ToString(CultureInfo.InvariantCulture));
+            if (HdrTransfers.Contains(v.Transfer)) parts.Add("HDR");
+            return string.Join(" ", parts);
+        }
+
+        void WarnIfVideoMayNotPlay(MediaInfo info)
+        {
+            if (options.ConvertVideo) return;
+            StreamInfo video = info.Of("video").FirstOrDefault(v => !TvPlaysVideo(v));
+            if (video != null)
+                reporter.Log("  ⚠ vídeo " + DescribeVideo(video) + ": se a TV tocar o som com a tela preta, ligue \"Converter o vídeo para H.264\" e processe de novo");
         }
 
         // By the language tag; an untagged track counts when its title says Portuguese.
@@ -612,6 +662,30 @@ namespace LegendaTV
             string subtitle = srt != null ? "1:0" : "0:" + embedded.Index.ToString(CultureInfo.InvariantCulture);
             args.AddRange(new[] { "-map", subtitle, "-c", "copy" });
 
+            List<StreamInfo> videos = source.Of("video");
+            if (options.ConvertVideo)
+            {
+                for (int i = 0; i < videos.Count; i++)
+                {
+                    if (TvPlaysVideo(videos[i])) continue;
+                    string n = i.ToString(CultureInfo.InvariantCulture);
+                    bool hdr = HdrTransfers.Contains(videos[i].Transfer);
+                    var filters = new List<string>();
+                    if (hdr) filters.Add(ToneMapFilter);
+                    if (videos[i].Width > 1920 || videos[i].Height > 1080) filters.Add(FitFullHdFilter);
+                    filters.Add("format=yuv420p");
+                    // CRF 20 looks like the source; the rate cap keeps it within what TVs decode (High@4.1).
+                    args.AddRange(new[]
+                    {
+                        "-filter:v:" + n, string.Join(",", filters),
+                        "-c:v:" + n, "libx264", "-preset:v:" + n, "veryfast", "-crf:v:" + n, "20",
+                        "-profile:v:" + n, "high", "-maxrate:v:" + n, "20M", "-bufsize:v:" + n, "30M",
+                    });
+                    if (hdr) args.AddRange(new[] { "-color_primaries:v:" + n, "bt709", "-color_trc:v:" + n, "bt709", "-colorspace:v:" + n, "bt709" });
+                    notes.Add(string.Format("vídeo {0}: {1} → h264", i + 1, DescribeVideo(videos[i])));
+                }
+            }
+
             List<StreamInfo> audio = source.Of("audio");
             if (options.ConvertAudio)
             {
@@ -634,7 +708,7 @@ namespace LegendaTV
                 "-disposition:s:0", "default",
             });
             // Some TVs skip a track that is not flagged default, so make sure each kind has one.
-            if (!source.Of("video").Any(s => s.Default)) args.AddRange(new[] { "-disposition:v:0", "default" });
+            if (!videos.Any(s => s.Default)) args.AddRange(new[] { "-disposition:v:0", "default" });
             if (audio.Count > 0 && !audio.Any(s => s.Default)) args.AddRange(new[] { "-disposition:a:0", "default" });
             if (outExt != ".mkv") args.AddRange(new[] { "-movflags", "+faststart" });
             args.Add(temp);
@@ -642,10 +716,12 @@ namespace LegendaTV
         }
 
         // expected: cues of the subtitle as ffmpeg reads it, or packets for an image subtitle.
-        string Verify(MediaInfo source, string temp, bool keepsAttachments, bool image, long expected, double lastCue, string check, Action<double> progress)
+        string Verify(MediaInfo source, string temp, bool keepsAttachments, bool convertedVideo, bool image, long expected, double lastCue,
+            string check, Action<double> progress)
         {
             MediaInfo output = Probe(temp);
             if (output.Of("video").Count != source.Of("video").Count) return "faltou vídeo";
+            if (convertedVideo && !output.Of("video").All(TvPlaysVideo)) return "o vídeo convertido não ficou em H.264 até 1080p";
             if (output.Of("audio").Count != source.Of("audio").Count) return "faltou áudio";
             if (keepsAttachments && output.Of("attachment").Count != source.Of("attachment").Count) return "faltou anexo";
             List<StreamInfo> subtitles = output.Of("subtitle");
@@ -707,7 +783,8 @@ namespace LegendaTV
             int code = RunProcess(ffprobe, new List<string>
             {
                 "-v", "error",
-                "-show_entries", "format=duration:stream=index,codec_type,codec_name,channels:stream_tags=language,title"
+                "-show_entries", "format=duration:stream=index,codec_type,codec_name,channels,pix_fmt,width,height,color_transfer"
+                    + ":stream_tags=language,title"
                     + ":stream_disposition=default,forced,hearing_impaired,attached_pic",
                 "-of", "compact=p=1:nk=0",
                 file,
@@ -739,6 +816,10 @@ namespace LegendaTV
                         case "codec_type": stream.Type = kv.Value; break;
                         case "codec_name": stream.Codec = kv.Value; break;
                         case "channels": int.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out stream.Channels); break;
+                        case "pix_fmt": stream.PixelFormat = kv.Value; break;
+                        case "color_transfer": stream.Transfer = kv.Value; break;
+                        case "width": int.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out stream.Width); break;
+                        case "height": int.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out stream.Height); break;
                         case "tag:language": stream.Language = kv.Value.ToLowerInvariant(); break;
                         case "tag:title": stream.Title = kv.Value; break;
                         case "disposition:default": stream.Default = kv.Value == "1"; break;
