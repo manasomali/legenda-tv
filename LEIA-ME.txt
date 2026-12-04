@@ -30,6 +30,11 @@ Opções (as chaves no meio da janela)
 - Salvar como .mkv (recomendado): TVs antigas costumam mostrar melhor a legenda embutida em .mkv do que em .mp4.
 - Converter o áudio para AC3: marque se a TV mostra a imagem mas fica sem som
   (áudio E-AC3, DTS ou TrueHD). Só o áudio é convertido.
+- Converter o vídeo para H.264: marque se a TV toca o som mas a imagem fica preta. Acontece com
+  vídeos HEVC (x265), de 10 bits, 4K ou HDR, que muitas TVs não decodificam. Só esses vídeos são
+  convertidos, para H.264 de até 1080p (o HDR vira cores normais); os outros continuam só copiados.
+  Demora: num processador comum, uns 15 minutos por filme de 2 horas, e o arquivo fica maior.
+  Sem essa opção, o registro avisa quais vídeos podem dar tela preta.
 
 Pendrive
 - Arquivos com mais de 4 GB não cabem num pendrive formatado em FAT32.

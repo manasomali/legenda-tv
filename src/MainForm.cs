@@ -18,6 +18,7 @@ namespace LegendaTV
         readonly Card optionsCard;
         readonly ToggleSwitch mkvToggle;
         readonly ToggleSwitch audioToggle;
+        readonly ToggleSwitch videoToggle;
         readonly Card progressCard;
         readonly Label statusTitle;
         readonly Label statusDetail;
@@ -56,9 +57,10 @@ namespace LegendaTV
             if (appIcon != null) Icon = appIcon;
             DoubleBuffered = true;
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = SizeFromClientSize(new Size(Ui.S(600), Ui.S(540)));
             Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
             Size chrome = SizeFromClientSize(Size.Empty);
+            // Room for two rows of options and a few log lines, but never taller than the screen.
+            MinimumSize = SizeFromClientSize(new Size(Ui.S(600), Math.Min(Ui.S(600), area.Height - chrome.Height)));
             ClientSize = new Size(Math.Min(Ui.S(800), area.Width - chrome.Width), Math.Min(Ui.S(720), area.Height - chrome.Height));
 
             header = new Header(theme)
@@ -75,7 +77,7 @@ namespace LegendaTV
             mkvToggle = new ToggleSwitch(theme)
             {
                 Text = "Salvar como .mkv",
-                Description = "Recomendado: TVs antigas mostram melhor a legenda embutida em .mkv do que em .mp4.",
+                Description = "Recomendado: TVs antigas mostram melhor a legenda em .mkv.",
                 Checked = true,
                 Font = strongFont,
                 DescriptionFont = small,
@@ -84,14 +86,21 @@ namespace LegendaTV
             audioToggle = new ToggleSwitch(theme)
             {
                 Text = "Converter o áudio para AC3",
-                Description = "Use se a TV mostra a imagem mas fica sem som. Só o áudio é convertido.",
+                Description = "Use se a TV mostra a imagem mas fica sem som.",
                 Font = strongFont,
                 DescriptionFont = small,
                 TabIndex = 1,
             };
+            videoToggle = new ToggleSwitch(theme)
+            {
+                Text = "Converter o vídeo para H.264",
+                Description = "Use se a TV toca o som com a tela preta (vídeos HEVC/x265). Demora mais.",
+                Font = strongFont,
+                DescriptionFont = small,
+                TabIndex = 2,
+            };
             optionsCard = new Card(theme) { TabIndex = 1 };
-            optionsCard.Controls.Add(mkvToggle);
-            optionsCard.Controls.Add(audioToggle);
+            optionsCard.Controls.AddRange(new Control[] { mkvToggle, audioToggle, videoToggle });
 
             statusTitle = new Label { AutoEllipsis = true, UseMnemonic = false, Font = statusFont };
             statusDetail = new Label { AutoEllipsis = true, UseMnemonic = false, ForeColor = theme.Muted };
@@ -162,24 +171,24 @@ namespace LegendaTV
                 header.SetBounds(pad, pad, width, header.MeasureHeight());
                 dropZone.SetBounds(pad, header.Bottom + Ui.S(16), width, Ui.S(76));
 
-                // The two options side by side when both fit, one above the other otherwise.
-                int optionsWidth = width - 2 * inner, columnGap = Ui.S(24);
-                int column = (optionsWidth - columnGap) / 2;
-                int optionsHeight;
-                if (column >= Ui.S(260))
+                // As many option columns as fit with every title whole (and at least 210 px), filled row by row.
+                ToggleSwitch[] toggles = { mkvToggle, audioToggle, videoToggle };
+                int optionsWidth = width - 2 * inner, columnGap = Ui.S(24), rowGap = Ui.S(12);
+                int minColumn = Ui.S(210);
+                foreach (ToggleSwitch toggle in toggles) minColumn = Math.Max(minColumn, toggle.MinimumWidth);
+                int columns = toggles.Length;
+                while (columns > 1 && (optionsWidth - columnGap * (columns - 1)) / columns < minColumn) columns--;
+                int column = (optionsWidth - columnGap * (columns - 1)) / columns;
+                int y = inner;
+                for (int first = 0; first < toggles.Length; first += columns)
                 {
-                    optionsHeight = Math.Max(mkvToggle.MeasureHeight(column), audioToggle.MeasureHeight(column));
-                    mkvToggle.SetBounds(inner, inner, column, optionsHeight);
-                    audioToggle.SetBounds(inner + column + columnGap, inner, column, optionsHeight);
+                    int count = Math.Min(columns, toggles.Length - first);
+                    int rowHeight = 0;
+                    for (int i = 0; i < count; i++) rowHeight = Math.Max(rowHeight, toggles[first + i].MeasureHeight(column));
+                    for (int i = 0; i < count; i++) toggles[first + i].SetBounds(inner + i * (column + columnGap), y, column, rowHeight);
+                    y += rowHeight + rowGap;
                 }
-                else
-                {
-                    int first = mkvToggle.MeasureHeight(optionsWidth), second = audioToggle.MeasureHeight(optionsWidth);
-                    mkvToggle.SetBounds(inner, inner, optionsWidth, first);
-                    audioToggle.SetBounds(inner, inner + first + Ui.S(12), optionsWidth, second);
-                    optionsHeight = first + Ui.S(12) + second;
-                }
-                optionsCard.SetBounds(pad, dropZone.Bottom + Ui.S(12), width, optionsHeight + 2 * inner);
+                optionsCard.SetBounds(pad, dropZone.Bottom + Ui.S(12), width, y - rowGap + inner);
 
                 int top = optionsCard.Bottom + Ui.S(12);
                 progressCard.SetBounds(pad, top, width, Math.Max(Ui.S(200), ClientSize.Height - pad - top));
@@ -307,7 +316,7 @@ namespace LegendaTV
                 return;
             }
 
-            var options = new Options { ForceMkv = mkvToggle.Checked, ConvertAudio = audioToggle.Checked };
+            var options = new Options { ForceMkv = mkvToggle.Checked, ConvertAudio = audioToggle.Checked, ConvertVideo = videoToggle.Checked };
             Processor current = processor = new Processor(ffmpeg, ffprobe, options, this);
             string root = Path.GetFullPath(folder);
             cancelling = false;
@@ -392,6 +401,7 @@ namespace LegendaTV
             dropZone.Enabled = !running;
             mkvToggle.Enabled = !running;
             audioToggle.Enabled = !running;
+            videoToggle.Enabled = !running;
             startButton.Visible = !running;
             cancelButton.Visible = running;
             cancelButton.Enabled = running;
