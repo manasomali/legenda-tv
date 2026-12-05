@@ -71,6 +71,35 @@ namespace LegendaTV
         public bool HeaderLogged;
     }
 
+    // An H.264 encoder and its rate settings, which apply to one output video stream at a time.
+    sealed class VideoEncoder
+    {
+        public readonly string Codec;
+        // For the log: who does the work, "placa de vídeo NVIDIA" or "CPU".
+        public readonly string Label;
+        readonly string[] settings;
+
+        public VideoEncoder(string codec, string label, params string[] settings)
+        {
+            Codec = codec;
+            Label = label;
+            this.settings = settings;
+        }
+
+        // ffmpeg arguments for output video stream n, e.g. "-c:v:0 h264_nvenc -cq:v:0 24".
+        public List<string> Args(string n)
+        {
+            string stream = ":v:" + n;
+            var args = new List<string> { "-c" + stream, Codec, "-profile" + stream, "high" };
+            for (int i = 0; i + 1 < settings.Length; i += 2)
+            {
+                args.Add(settings[i] + stream);
+                args.Add(settings[i + 1]);
+            }
+            return args;
+        }
+    }
+
     // A failure that only concerns one file: it is logged and the next file goes on.
     sealed class FileProblem : Exception
     {
@@ -110,6 +139,22 @@ namespace LegendaTV
         // HDR (PQ or HLG) to SDR BT.709, so the picture is not washed out on an SDR TV.
         const string ToneMapFilter = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
         const string FitFullHdFilter = "scale=w=1920:h=1080:force_original_aspect_ratio=decrease:force_divisible_by=2";
+        // Hardware H.264 encoders first; the first that encodes a test clip on this PC is used, else libx264 on the CPU.
+        static readonly VideoEncoder[] HardwareEncoders =
+        {
+            // NVIDIA: constant quality, capped like libx264. CQ 24 matched CRF 20 in size and SSIM, a little sharper.
+            new VideoEncoder("h264_nvenc", "placa de vídeo NVIDIA",
+                "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "24", "-b", "0", "-maxrate", "20M", "-bufsize", "30M"),
+            // AMD: constant QP, the rate control every AMF driver has.
+            new VideoEncoder("h264_amf", "placa de vídeo AMD",
+                "-quality", "balanced", "-rc", "cqp", "-qp_i", "22", "-qp_p", "24", "-qp_b", "26"),
+            // Intel Quick Sync: constant quality (ICQ).
+            new VideoEncoder("h264_qsv", "placa de vídeo Intel",
+                "-preset", "medium", "-global_quality", "23"),
+        };
+        // CRF 20 looks like the source; the rate cap keeps it within what TVs decode (High@4.1).
+        static readonly VideoEncoder CpuEncoder = new VideoEncoder("libx264", "CPU",
+            "-preset", "veryfast", "-crf", "20", "-maxrate", "20M", "-bufsize", "30M");
         // Text subtitles are rewritten as SRT (mov_text in .mp4); image ones are copied, and only fit in .mkv.
         static readonly HashSet<string> TextSubtitleCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text" };
         static readonly HashSet<string> ImageSubtitleCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle" };
@@ -133,6 +178,8 @@ namespace LegendaTV
         readonly object processLock = new object();
         Process running;
         volatile bool cancelled;
+        // Chosen on the first video this run converts.
+        VideoEncoder encoder;
 
         public Processor(string ffmpeg, string ffprobe, Options options, IReporter reporter)
         {
@@ -486,9 +533,29 @@ namespace LegendaTV
                 var notes = new List<string>();
                 var errors = new List<string>();
                 double writeTo = convertVideo ? ConvertShare : WriteShare;
-                int code = RunFfmpeg(BuildArgs(video, ext, srt, embedded, source, outExt, temp, notes), source.Duration,
+                VideoEncoder encoder = null;
+                if (convertVideo)
+                {
+                    reporter.Progress(index, count, name, "Preparando a conversão", writeFrom);
+                    encoder = ChooseEncoder();
+                    if (cancelled) return Result.Cancelled;
+                }
+                int code = RunFfmpeg(BuildArgs(video, ext, srt, embedded, source, outExt, temp, encoder, notes), source.Duration,
                     Stage(index, count, name, convertVideo ? "Convertendo o vídeo" : "Gravando", writeFrom, writeTo), errors);
                 if (cancelled) return Result.Cancelled;
+                if (code != 0 && encoder != null && encoder != CpuEncoder)
+                {
+                    // A card can pass the test clip and still refuse a real video (size, a session limit):
+                    // this video and the rest of the run go to the CPU.
+                    reporter.Log("  ⚠ a conversão pela " + encoder.Label + " falhou (" + LastLines(errors, code) + "); convertendo pela CPU");
+                    this.encoder = encoder = CpuEncoder;
+                    notes.Clear();
+                    errors.Clear();
+                    TryDelete(temp);
+                    code = RunFfmpeg(BuildArgs(video, ext, srt, embedded, source, outExt, temp, encoder, notes), source.Duration,
+                        Stage(index, count, name, "Convertendo o vídeo pela CPU", writeFrom, writeTo), errors);
+                    if (cancelled) return Result.Cancelled;
+                }
                 if (code != 0) throw new FileProblem("o ffmpeg falhou: " + LastLines(errors, code));
 
                 string problem = Verify(source, temp, outExt == ".mkv" && ext == ".mkv", convertVideo, image, expected, lastCue, check,
@@ -651,7 +718,9 @@ namespace LegendaTV
         }
 
         // srt is an .srt to add; without it, embedded is the video's own subtitle to keep.
-        List<string> BuildArgs(string video, string ext, string srt, StreamInfo embedded, MediaInfo source, string outExt, string temp, List<string> notes)
+        // encoder converts the video the TV may not play; null when the video is copied as is.
+        List<string> BuildArgs(string video, string ext, string srt, StreamInfo embedded, MediaInfo source, string outExt, string temp,
+            VideoEncoder encoder, List<string> notes)
         {
             var args = new List<string>();
             if (ext == ".avi") args.AddRange(new[] { "-fflags", "+genpts" });
@@ -663,7 +732,7 @@ namespace LegendaTV
             args.AddRange(new[] { "-map", subtitle, "-c", "copy" });
 
             List<StreamInfo> videos = source.Of("video");
-            if (options.ConvertVideo)
+            if (encoder != null)
             {
                 for (int i = 0; i < videos.Count; i++)
                 {
@@ -671,18 +740,14 @@ namespace LegendaTV
                     string n = i.ToString(CultureInfo.InvariantCulture);
                     bool hdr = HdrTransfers.Contains(videos[i].Transfer);
                     var filters = new List<string>();
-                    if (hdr) filters.Add(ToneMapFilter);
+                    // Fitting to 1080p first leaves the tone mapping, the slowest step, a quarter of a 4K picture.
                     if (videos[i].Width > 1920 || videos[i].Height > 1080) filters.Add(FitFullHdFilter);
+                    if (hdr) filters.Add(ToneMapFilter);
                     filters.Add("format=yuv420p");
-                    // CRF 20 looks like the source; the rate cap keeps it within what TVs decode (High@4.1).
-                    args.AddRange(new[]
-                    {
-                        "-filter:v:" + n, string.Join(",", filters),
-                        "-c:v:" + n, "libx264", "-preset:v:" + n, "veryfast", "-crf:v:" + n, "20",
-                        "-profile:v:" + n, "high", "-maxrate:v:" + n, "20M", "-bufsize:v:" + n, "30M",
-                    });
+                    args.AddRange(new[] { "-filter:v:" + n, string.Join(",", filters) });
+                    args.AddRange(encoder.Args(n));
                     if (hdr) args.AddRange(new[] { "-color_primaries:v:" + n, "bt709", "-color_trc:v:" + n, "bt709", "-colorspace:v:" + n, "bt709" });
-                    notes.Add(string.Format("vídeo {0}: {1} → h264", i + 1, DescribeVideo(videos[i])));
+                    notes.Add(string.Format("vídeo {0}: {1} → h264, pela {2}", i + 1, DescribeVideo(videos[i]), encoder.Label));
                 }
             }
 
@@ -742,6 +807,23 @@ namespace LegendaTV
             if (got != expected) return string.Format("{0} de {1} falas", got, expected);
             if (embedded.IndexOf('�') >= 0) return "acentos corrompidos";
             return null;
+        }
+
+        // The first hardware encoder that turns a second of test picture into H.264, with the settings
+        // it will use; libx264 when none does (no such card, or an old driver). Kept for the rest of the run.
+        VideoEncoder ChooseEncoder()
+        {
+            if (encoder != null) return encoder;
+            foreach (VideoEncoder candidate in HardwareEncoders)
+            {
+                var args = new List<string> { "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=1", "-vf", "format=yuv420p" };
+                args.AddRange(candidate.Args("0"));
+                args.AddRange(new[] { "-f", "null", "-" });
+                int code = RunFfmpeg(args, 0, null, new List<string>());
+                if (cancelled) return CpuEncoder;
+                if (code == 0) return encoder = candidate;
+            }
+            return encoder = CpuEncoder;
         }
 
         // One subtitle stream of input (map, e.g. 0:s:0) as SRT text, as ffmpeg sees it; null if ffmpeg fails.
