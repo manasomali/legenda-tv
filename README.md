@@ -1,6 +1,6 @@
 # LegendaTV
 
-Programa para Windows que deixa uma única legenda em português em cada vídeo, para assistir na TV pelo pendrive, inclusive em TVs antigas. A legenda vem do `.srt` ao lado do vídeo ou, se não houver `.srt`, é a legenda em português do Brasil que o vídeo já tem; forçadas e de Portugal não contam. Ela fica como a faixa "Português (Brasil)", ligada por padrão, e as outras legendas saem. Vídeo e áudio são copiados sem recodificar. Com as opções ligadas, o áudio que a TV pode não tocar vira AC3, e o vídeo que ela pode não decodificar (HEVC, 10 bits, acima de 1080p ou HDR, que dão tela preta com som) vira H.264 8 bits de até 1080p em SDR.
+Programa para Windows que deixa uma única legenda em português em cada vídeo, para assistir na TV pelo pendrive, inclusive em TVs antigas. A legenda vem do `.srt` ao lado do vídeo ou, se não houver `.srt`, é a legenda em português do Brasil que o vídeo já tem; forçadas e de Portugal não contam. Ela fica como a faixa "Português (Brasil)", ligada por padrão, e as outras legendas saem. Vídeo e áudio são copiados sem recodificar. Com as opções ligadas, o áudio que a TV pode não tocar vira AC3, e o vídeo que ela pode não decodificar (HEVC, 10 bits, acima de 1080p ou HDR, que dão tela preta com som) vira H.264 8 bits de até 1080p em SDR, pela placa de vídeo quando há uma que o ffmpeg use (NVENC, AMF ou Quick Sync) e, senão, pelo processador (libx264).
 
 O guia para quem só vai usar o programa está em [LEIA-ME.txt](LEIA-ME.txt).
 

@@ -33,7 +33,9 @@ Opções (as chaves no meio da janela)
 - Converter o vídeo para H.264: marque se a TV toca o som mas a imagem fica preta. Acontece com
   vídeos HEVC (x265), de 10 bits, 4K ou HDR, que muitas TVs não decodificam. Só esses vídeos são
   convertidos, para H.264 de até 1080p (o HDR vira cores normais); os outros continuam só copiados.
-  Demora: num processador comum, uns 15 minutos por filme de 2 horas, e o arquivo fica maior.
+  Demora, e o arquivo fica maior. Se o PC tiver placa de vídeo NVIDIA, AMD ou Intel que converta
+  vídeo, o programa usa a placa, que é mais rápida e deixa o PC livre; senão, usa o processador
+  (num processador comum, uns 15 minutos por filme de 2 horas).
   Sem essa opção, o registro avisa quais vídeos podem dar tela preta.
 
 Pendrive
