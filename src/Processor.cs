@@ -77,7 +77,7 @@ namespace LegendaTV
     sealed class VideoEncoder
     {
         public readonly string Codec;
-        // For the log: who does the work, "placa de vídeo NVIDIA" or "CPU".
+        // For the window and the log: who does the work, "placa de vídeo NVIDIA" or "CPU".
         public readonly string Label;
         readonly string[] settings;
 
@@ -86,6 +86,11 @@ namespace LegendaTV
             Codec = codec;
             Label = label;
             this.settings = settings;
+        }
+
+        public bool OnGraphicsCard
+        {
+            get { return Codec != "libx264"; }
         }
 
         // ffmpeg arguments for output video stream n, e.g. "-c:v:0 h264_nvenc -cq:v:0 24".
@@ -180,8 +185,10 @@ namespace LegendaTV
         readonly object processLock = new object();
         Process running;
         volatile bool cancelled;
-        // Chosen on the first video this run converts.
+        // The detected encoder, set on the first video this run converts; the CPU after a card fails.
         VideoEncoder encoder;
+        static readonly object DetectLock = new object();
+        static VideoEncoder detected;
 
         public Processor(string ffmpeg, string ffprobe, Options options, IReporter reporter)
         {
@@ -570,12 +577,18 @@ namespace LegendaTV
                 VideoEncoder encoder = null;
                 if (convertVideo)
                 {
-                    reporter.Progress(index, count, name, "Preparando a conversão", writeFrom);
-                    encoder = ChooseEncoder();
+                    reporter.Progress(index, count, name, "Vendo se a placa de vídeo converte", writeFrom);
+                    if (this.encoder == null) this.encoder = DetectEncoder(ffmpeg);
+                    encoder = this.encoder;
                     if (cancelled) return Result.Cancelled;
+                    reporter.Log("  convertendo o vídeo pela " + encoder.Label + " (" + encoder.Codec + ")");
+                }
+                else if (options.ConvertVideo)
+                {
+                    reporter.Log("  vídeo " + DescribeVideo(source.Of("video")[0]) + ": a TV já toca, vai sem converter");
                 }
                 int code = RunFfmpeg(BuildArgs(video, ext, srt, embedded, source, outExt, temp, encoder, notes), source.Duration,
-                    Stage(index, count, name, convertVideo ? "Convertendo o vídeo" : "Gravando", writeFrom, writeTo), errors);
+                    Stage(index, count, name, encoder != null ? "Convertendo pela " + encoder.Label : "Gravando", writeFrom, writeTo), errors);
                 if (cancelled) return Result.Cancelled;
                 if (code != 0 && encoder != null && encoder != CpuEncoder)
                 {
@@ -587,7 +600,7 @@ namespace LegendaTV
                     errors.Clear();
                     TryDelete(temp);
                     code = RunFfmpeg(BuildArgs(video, ext, srt, embedded, source, outExt, temp, encoder, notes), source.Duration,
-                        Stage(index, count, name, "Convertendo o vídeo pela CPU", writeFrom, writeTo), errors);
+                        Stage(index, count, name, "Convertendo pela CPU", writeFrom, writeTo), errors);
                     if (cancelled) return Result.Cancelled;
                 }
                 if (code != 0) throw new FileProblem("o ffmpeg falhou: " + LastLines(errors, code));
@@ -844,20 +857,62 @@ namespace LegendaTV
         }
 
         // The first hardware encoder that turns a second of test picture into H.264, with the settings
-        // it will use; libx264 when none does (no such card, or an old driver). Kept for the rest of the run.
-        VideoEncoder ChooseEncoder()
+        // it will use; libx264 when none does (no such card, or an old driver). Found once per program
+        // run, so the window can show it before anything is processed.
+        public static VideoEncoder DetectEncoder(string ffmpeg)
         {
-            if (encoder != null) return encoder;
-            foreach (VideoEncoder candidate in HardwareEncoders)
+            lock (DetectLock)
             {
-                var args = new List<string> { "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=1", "-vf", "format=yuv420p" };
-                args.AddRange(candidate.Args("0"));
-                args.AddRange(new[] { "-f", "null", "-" });
-                int code = RunFfmpeg(args, 0, null, new List<string>());
-                if (cancelled) return CpuEncoder;
-                if (code == 0) return encoder = candidate;
+                if (detected != null) return detected;
+                foreach (VideoEncoder candidate in HardwareEncoders)
+                {
+                    if (EncodesTestClip(ffmpeg, candidate)) return detected = candidate;
+                }
+                return detected = CpuEncoder;
             }
-            return encoder = CpuEncoder;
+        }
+
+        static bool EncodesTestClip(string ffmpeg, VideoEncoder candidate)
+        {
+            var args = new List<string> { "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=1", "-vf", "format=yuv420p" };
+            args.AddRange(candidate.Args("0"));
+            args.AddRange(new[] { "-f", "null", "-" });
+            var info = new ProcessStartInfo(ffmpeg, string.Join(" ", args.Select(Quote)))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            try
+            {
+                using (var process = new Process { StartInfo = info })
+                {
+                    process.OutputDataReceived += (s, e) => { };
+                    process.ErrorDataReceived += (s, e) => { };
+                    process.Start();
+                    process.BeginOutputReadLine();
+                    process.BeginErrorReadLine();
+                    // A second of 720p takes well under this; a hung driver must not hold the program.
+                    if (!process.WaitForExit(30000))
+                    {
+                        try
+                        {
+                            process.Kill();
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // Exited meanwhile.
+                        }
+                        return false;
+                    }
+                    return process.ExitCode == 0;
+                }
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                return false;
+            }
         }
 
         // One subtitle stream of input (map, e.g. 0:s:0) as SRT text, as ffmpeg sees it; null if ffmpeg fails.
