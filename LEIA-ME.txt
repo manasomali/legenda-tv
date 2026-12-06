@@ -37,6 +37,11 @@ Opções (as chaves no meio da janela)
   vídeo, o programa usa a placa, que é mais rápida e deixa o PC livre; senão, usa o processador
   (num processador comum, uns 15 minutos por filme de 2 horas).
   Sem essa opção, o registro avisa quais vídeos podem dar tela preta.
+- Remover o .srt depois: no fim, manda para a Lixeira cada .srt que entrou no vídeo e foi conferido.
+  Se o mesmo .srt serve a dois vídeos (o mesmo episódio em 720p e 1080p), ele só sai quando os
+  dois ficaram prontos. Em pendrive não há Lixeira, então lá o .srt é apagado de vez.
+  Um vídeo que já estava pronto não faz o .srt sair, porque não dá para saber se a legenda dele
+  veio desse .srt.
 
 Pendrive
 - Arquivos com mais de 4 GB não cabem num pendrive formatado em FAT32.

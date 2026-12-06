@@ -192,6 +192,39 @@ namespace LegendaTV
         [DllImport("user32.dll")]
         static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct SHFILEOPSTRUCT
+        {
+            public IntPtr hwnd;
+            public uint wFunc;
+            public string pFrom;
+            public string pTo;
+            public ushort fFlags;
+            public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            public string lpszProgressTitle;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern int SHFileOperation(ref SHFILEOPSTRUCT operation);
+
+        // Sends a file to the Recycle Bin without any dialog. Drives without one (pen drives,
+        // network folders) delete it for good. False if the file is still there.
+        public static bool Recycle(string path)
+        {
+            const uint FO_DELETE = 3;
+            const ushort FOF_SILENT = 0x4, FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_NOERRORUI = 0x400;
+            var operation = new SHFILEOPSTRUCT
+            {
+                wFunc = FO_DELETE,
+                // A list of paths, each ending in a null and the list in another.
+                pFrom = Path.GetFullPath(path) + "\0\0",
+                fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI,
+            };
+            int code = SHFileOperation(ref operation);
+            return code == 0 && !operation.fAnyOperationsAborted && !File.Exists(path);
+        }
+
         // Shows the last line of a multiline text box, with or without focus.
         public static void ScrollToBottom(Control control)
         {
