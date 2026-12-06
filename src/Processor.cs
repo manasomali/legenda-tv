@@ -46,6 +46,7 @@ namespace LegendaTV
         public int Width;
         public int Height;
         public int Channels;
+        public int SampleRate;
         public bool Default;
         public bool Forced;
         public bool HearingImpaired;
@@ -115,7 +116,7 @@ namespace LegendaTV
 
     // Makes each video's .srt its only subtitle track or, without an .srt, keeps only the
     // Portuguese subtitle the video already has. Video and audio are stream-copied (re-encoded
-    // to H.264 / AC3 only when asked and the TV may not play them), the result is checked, and
+    // to H.264 / stereo AAC only when asked and the TV may not play them), the result is checked, and
     // only then does it replace the original.
     sealed class Processor
     {
@@ -137,7 +138,9 @@ namespace LegendaTV
         const long ConvertedSizeDivisor = 2;
 
         static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".avi" };
-        static readonly HashSet<string> TvAudioCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "aac", "ac3", "mp3", "mp2" };
+        // Audio TVs and projectors play without a Dolby license or a multichannel decoder: stereo AAC or MP3.
+        // AC3, E-AC3, DTS and 5.1 AAC are the usual cases of a picture without sound.
+        static readonly HashSet<string> TvAudioCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "aac", "mp3" };
         // Video old TVs decode: 8-bit 4:2:0 H.264 (or an older MPEG codec) up to 1080p, without HDR.
         // HEVC is the usual case of a TV that plays the sound over a black picture.
         static readonly HashSet<string> TvVideoCodecs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "h264", "mpeg4", "mpeg2video", "msmpeg4v3" };
@@ -507,6 +510,7 @@ namespace LegendaTV
             {
                 reporter.Log("  ✔ já estava pronto");
                 WarnIfVideoMayNotPlay(source);
+                WarnIfAudioMayNotPlay(source);
                 WarnIfTooBigForFat32(video);
                 return Result.AlreadyReady;
             }
@@ -659,6 +663,7 @@ namespace LegendaTV
                 foreach (string note in notes) reporter.Log("  " + note);
                 reporter.Log("  ✔ pronto (" + FormatSize(new FileInfo(final).Length) + ")");
                 WarnIfVideoMayNotPlay(source);
+                WarnIfAudioMayNotPlay(source);
                 WarnIfTooBigForFat32(final);
                 return Result.Done;
             }
@@ -676,7 +681,7 @@ namespace LegendaTV
         {
             List<StreamInfo> subtitles = info.Of("subtitle");
             if (subtitles.Count != 1 || subtitles[0].Language != "por") return false;
-            if (options.ConvertAudio && info.Of("audio").Any(a => !TvAudioCodecs.Contains(a.Codec))) return false;
+            if (options.ConvertAudio && info.Of("audio").Any(a => !TvPlaysAudio(a))) return false;
             if (options.ConvertVideo && info.Of("video").Any(v => !TvPlaysVideo(v))) return false;
             if (subtitle != null) return File.GetLastWriteTimeUtc(subtitle) <= File.GetLastWriteTimeUtc(video);
             StreamInfo only = subtitles[0];
@@ -709,6 +714,19 @@ namespace LegendaTV
                 .FirstOrDefault();
         }
 
+        static bool TvPlaysAudio(StreamInfo a)
+        {
+            return TvAudioCodecs.Contains(a.Codec) && a.Channels <= 2 && a.SampleRate <= 48000;
+        }
+
+        // For the log: "eac3 5.1", "aac estéreo".
+        static string DescribeAudio(StreamInfo a)
+        {
+            string layout = a.Channels == 1 ? "mono" : a.Channels == 2 ? "estéreo" : a.Channels == 6 ? "5.1" : a.Channels == 8 ? "7.1"
+                : a.Channels.ToString(CultureInfo.InvariantCulture) + " canais";
+            return a.Channels > 0 ? a.Codec + " " + layout : a.Codec;
+        }
+
         static bool TvPlaysVideo(StreamInfo v)
         {
             return TvVideoCodecs.Contains(v.Codec) && TvPixelFormats.Contains(v.PixelFormat)
@@ -733,6 +751,14 @@ namespace LegendaTV
             StreamInfo video = info.Of("video").FirstOrDefault(v => !TvPlaysVideo(v));
             if (video != null)
                 reporter.Log("  ⚠ vídeo " + DescribeVideo(video) + ": se a TV tocar o som com a tela preta, ligue \"Converter o vídeo para H.264\" e processe de novo");
+        }
+
+        void WarnIfAudioMayNotPlay(MediaInfo info)
+        {
+            if (options.ConvertAudio) return;
+            StreamInfo audio = info.Of("audio").FirstOrDefault(a => !TvPlaysAudio(a));
+            if (audio != null)
+                reporter.Log("  ⚠ áudio " + DescribeAudio(audio) + ": se a TV ficar sem som, ligue \"Converter o áudio para AAC estéreo\" e processe de novo");
         }
 
         // By the language tag; an untagged track counts when its title says Portuguese.
@@ -803,11 +829,12 @@ namespace LegendaTV
             {
                 for (int i = 0; i < audio.Count; i++)
                 {
-                    if (TvAudioCodecs.Contains(audio[i].Codec)) continue;
+                    if (TvPlaysAudio(audio[i])) continue;
                     string n = i.ToString(CultureInfo.InvariantCulture);
-                    args.AddRange(new[] { "-c:a:" + n, "ac3", "-b:a:" + n, audio[i].Channels > 2 ? "640k" : "192k" });
-                    if (audio[i].Channels > 6) args.AddRange(new[] { "-ac:a:" + n, "6" });
-                    notes.Add(string.Format("áudio {0}: {1} → ac3", i + 1, audio[i].Codec));
+                    // 5.1 and 7.1 are mixed down to two channels; AAC above 48 kHz is rare on TVs.
+                    args.AddRange(new[] { "-c:a:" + n, "aac", "-b:a:" + n, "192k", "-ac:a:" + n, "2" });
+                    if (audio[i].SampleRate > 48000) args.AddRange(new[] { "-ar:a:" + n, "48000" });
+                    notes.Add(string.Format("áudio {0}: {1} → aac estéreo", i + 1, DescribeAudio(audio[i])));
                 }
             }
 
@@ -835,6 +862,7 @@ namespace LegendaTV
             if (output.Of("video").Count != source.Of("video").Count) return "faltou vídeo";
             if (convertedVideo && !output.Of("video").All(TvPlaysVideo)) return "o vídeo convertido não ficou em H.264 até 1080p";
             if (output.Of("audio").Count != source.Of("audio").Count) return "faltou áudio";
+            if (options.ConvertAudio && !output.Of("audio").All(TvPlaysAudio)) return "o áudio convertido não ficou em AAC estéreo";
             if (keepsAttachments && output.Of("attachment").Count != source.Of("attachment").Count) return "faltou anexo";
             List<StreamInfo> subtitles = output.Of("subtitle");
             if (subtitles.Count != 1 || subtitles[0].Language != "por") return "a legenda nova não é a única";
@@ -954,7 +982,7 @@ namespace LegendaTV
             int code = RunProcess(ffprobe, new List<string>
             {
                 "-v", "error",
-                "-show_entries", "format=duration:stream=index,codec_type,codec_name,channels,pix_fmt,width,height,color_transfer"
+                "-show_entries", "format=duration:stream=index,codec_type,codec_name,channels,sample_rate,pix_fmt,width,height,color_transfer"
                     + ":stream_tags=language,title"
                     + ":stream_disposition=default,forced,hearing_impaired,attached_pic",
                 "-of", "compact=p=1:nk=0",
@@ -987,6 +1015,7 @@ namespace LegendaTV
                         case "codec_type": stream.Type = kv.Value; break;
                         case "codec_name": stream.Codec = kv.Value; break;
                         case "channels": int.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out stream.Channels); break;
+                        case "sample_rate": int.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out stream.SampleRate); break;
                         case "pix_fmt": stream.PixelFormat = kv.Value; break;
                         case "color_transfer": stream.Transfer = kv.Value; break;
                         case "width": int.TryParse(kv.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out stream.Width); break;

@@ -88,8 +88,8 @@ namespace LegendaTV
             };
             audioToggle = new ToggleSwitch(theme)
             {
-                Text = "Converter o áudio para AC3",
-                Description = "Use se a TV mostra a imagem mas fica sem som.",
+                Text = "Converter o áudio para AAC estéreo",
+                Description = "Use se a TV mostra a imagem mas fica sem som (áudio AC3, DTS ou 5.1).",
                 Font = strongFont,
                 DescriptionFont = small,
                 TabIndex = 1,
