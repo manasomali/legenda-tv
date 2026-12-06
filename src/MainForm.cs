@@ -19,6 +19,7 @@ namespace LegendaTV
         readonly ToggleSwitch mkvToggle;
         readonly ToggleSwitch audioToggle;
         readonly ToggleSwitch videoToggle;
+        readonly ToggleSwitch removeSrtToggle;
         readonly Card progressCard;
         readonly Label statusTitle;
         readonly Label statusDetail;
@@ -99,8 +100,16 @@ namespace LegendaTV
                 DescriptionFont = small,
                 TabIndex = 2,
             };
+            removeSrtToggle = new ToggleSwitch(theme)
+            {
+                Text = "Remover o .srt depois",
+                Description = "O .srt vai para a Lixeira quando a legenda já está no vídeo, conferida.",
+                Font = strongFont,
+                DescriptionFont = small,
+                TabIndex = 3,
+            };
             optionsCard = new Card(theme) { TabIndex = 1 };
-            optionsCard.Controls.AddRange(new Control[] { mkvToggle, audioToggle, videoToggle });
+            optionsCard.Controls.AddRange(new Control[] { mkvToggle, audioToggle, videoToggle, removeSrtToggle });
 
             statusTitle = new Label { AutoEllipsis = true, UseMnemonic = false, Font = statusFont };
             statusDetail = new Label { AutoEllipsis = true, UseMnemonic = false, ForeColor = theme.Muted };
@@ -172,12 +181,15 @@ namespace LegendaTV
                 dropZone.SetBounds(pad, header.Bottom + Ui.S(16), width, Ui.S(76));
 
                 // As many option columns as fit with every title whole (and at least 210 px), filled row by row.
-                ToggleSwitch[] toggles = { mkvToggle, audioToggle, videoToggle };
+                ToggleSwitch[] toggles = { mkvToggle, audioToggle, videoToggle, removeSrtToggle };
                 int optionsWidth = width - 2 * inner, columnGap = Ui.S(24), rowGap = Ui.S(12);
                 int minColumn = Ui.S(210);
                 foreach (ToggleSwitch toggle in toggles) minColumn = Math.Max(minColumn, toggle.MinimumWidth);
                 int columns = toggles.Length;
                 while (columns > 1 && (optionsWidth - columnGap * (columns - 1)) / columns < minColumn) columns--;
+                // Even rows: four options in two rows of two, not three and one.
+                int rows = (toggles.Length + columns - 1) / columns;
+                columns = (toggles.Length + rows - 1) / rows;
                 int column = (optionsWidth - columnGap * (columns - 1)) / columns;
                 int y = inner;
                 for (int first = 0; first < toggles.Length; first += columns)
@@ -316,7 +328,13 @@ namespace LegendaTV
                 return;
             }
 
-            var options = new Options { ForceMkv = mkvToggle.Checked, ConvertAudio = audioToggle.Checked, ConvertVideo = videoToggle.Checked };
+            var options = new Options
+            {
+                ForceMkv = mkvToggle.Checked,
+                ConvertAudio = audioToggle.Checked,
+                ConvertVideo = videoToggle.Checked,
+                RemoveSubtitles = removeSrtToggle.Checked,
+            };
             Processor current = processor = new Processor(ffmpeg, ffprobe, options, this);
             string root = Path.GetFullPath(folder);
             cancelling = false;
@@ -402,6 +420,7 @@ namespace LegendaTV
             mkvToggle.Enabled = !running;
             audioToggle.Enabled = !running;
             videoToggle.Enabled = !running;
+            removeSrtToggle.Enabled = !running;
             startButton.Visible = !running;
             cancelButton.Visible = running;
             cancelButton.Enabled = running;

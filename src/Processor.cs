@@ -14,6 +14,8 @@ namespace LegendaTV
         public bool ForceMkv;
         public bool ConvertAudio;
         public bool ConvertVideo;
+        // Send each .srt to the Recycle Bin once it is inside its video(s).
+        public bool RemoveSubtitles;
     }
 
     interface IReporter
@@ -239,11 +241,15 @@ namespace LegendaTV
             List<Job> jobs = FindJobs(root, summary);
             reporter.Log(string.Format("{0} vídeo(s) para processar.", jobs.Count));
 
+            // null: failed, or not reached.
+            var outcomes = new Result?[jobs.Count];
             for (int i = 0; i < jobs.Count && !cancelled; i++)
             {
                 try
                 {
-                    switch (ProcessOne(jobs[i], i, jobs.Count, root))
+                    Result result = ProcessOne(jobs[i], i, jobs.Count, root);
+                    if (result != Result.Cancelled) outcomes[i] = result;
+                    switch (result)
                     {
                         case Result.Done: summary.Done++; break;
                         case Result.AlreadyReady: summary.AlreadyReady++; break;
@@ -258,6 +264,7 @@ namespace LegendaTV
                     reporter.Log("  ✖ " + (ex is FileProblem ? ex.Message : "erro: " + ex.Message));
                 }
             }
+            if (options.RemoveSubtitles) RemoveSubtitles(jobs, outcomes, root);
 
             summary.Cancelled = cancelled;
             reporter.Log("");
@@ -265,6 +272,33 @@ namespace LegendaTV
             reporter.Log(string.Format("Prontos agora: {0} · Já estavam prontos: {1} · Sem legenda: {2} · Com problema: {3}",
                 summary.Done, summary.AlreadyReady, summary.Missing, summary.Failed));
             return summary;
+        }
+
+        // An .srt goes once a video now carries it, checked, and no other video that uses it
+        // (the same episode in another file) still needs it: each of them is done or already ready.
+        // A video already ready is not enough alone, since its subtitle may not have come from this .srt.
+        void RemoveSubtitles(List<Job> jobs, Result?[] outcomes, string root)
+        {
+            var bySubtitle = Enumerable.Range(0, jobs.Count)
+                .Where(i => jobs[i].Subtitle != null)
+                .GroupBy(i => jobs[i].Subtitle, StringComparer.OrdinalIgnoreCase);
+            bool header = false;
+            foreach (var group in bySubtitle)
+            {
+                bool embedded = group.Any(i => outcomes[i] == Result.Done);
+                bool needed = group.Any(i => outcomes[i] != Result.Done && outcomes[i] != Result.AlreadyReady);
+                if (!embedded || needed) continue;
+                if (!header)
+                {
+                    reporter.Log("");
+                    reporter.Log("Removendo os .srt que já estão nos vídeos:");
+                    header = true;
+                }
+                string subtitle = group.Key;
+                reporter.Log(Native.Recycle(subtitle)
+                    ? "  " + Relative(root, subtitle)
+                    : "  ⚠ não consegui remover " + Relative(root, subtitle) + " (está aberto em algum programa?)");
+            }
         }
 
         List<Job> FindJobs(string root, Summary summary)
