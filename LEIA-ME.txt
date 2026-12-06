@@ -35,7 +35,9 @@ Opções (as chaves no meio da janela)
   convertidos, para H.264 de até 1080p (o HDR vira cores normais); os outros continuam só copiados.
   Demora, e o arquivo fica maior. Se o PC tiver placa de vídeo NVIDIA, AMD ou Intel que converta
   vídeo, o programa usa a placa, que é mais rápida e deixa o PC livre; senão, usa o processador
-  (num processador comum, uns 15 minutos por filme de 2 horas).
+  (num processador comum, uns 15 minutos por filme de 2 horas). Ao abrir, o programa testa a placa
+  e diz embaixo dessa opção, e no registro, quem vai converter; durante a conversão, o andamento
+  também mostra se é pela placa de vídeo ou pela CPU.
   Sem essa opção, o registro avisa quais vídeos podem dar tela preta.
 - Remover o .srt depois: no fim, manda para a Lixeira cada .srt que entrou no vídeo e foi conferido.
   Se o mesmo .srt serve a dois vídeos (o mesmo episódio em 720p e 1080p), ele só sai quando os

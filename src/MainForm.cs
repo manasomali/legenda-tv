@@ -9,6 +9,8 @@ namespace LegendaTV
 {
     sealed class MainForm : Form, IReporter
     {
+        const string VideoHelp = "Use se a TV toca o som com a tela preta (vídeos HEVC/x265).";
+
         readonly Theme theme;
         readonly List<Font> fonts = new List<Font>();
         readonly Font strongFont;
@@ -95,7 +97,7 @@ namespace LegendaTV
             videoToggle = new ToggleSwitch(theme)
             {
                 Text = "Converter o vídeo para H.264",
-                Description = "Use se a TV toca o som com a tela preta (vídeos HEVC/x265). Demora mais.",
+                Description = VideoHelp + " Demora mais.",
                 Font = strongFont,
                 DescriptionFont = small,
                 TabIndex = 2,
@@ -158,8 +160,32 @@ namespace LegendaTV
         {
             base.OnLoad(e);
             AppendLog("O andamento de cada vídeo aparece aqui.");
+            ShowVideoEncoder();
             // With a folder already given (dropped on the .exe), Enter starts right away.
             if (folder != null) ActiveControl = startButton;
+        }
+
+        // Tests the graphics card in the background and says on the H.264 option who will convert.
+        void ShowVideoEncoder()
+        {
+            string ffmpeg = Processor.FindTool("ffmpeg");
+            if (ffmpeg == null) return;
+            new Thread(() =>
+            {
+                VideoEncoder encoder = Processor.DetectEncoder(ffmpeg);
+                Post(() =>
+                {
+                    videoToggle.Description = encoder.OnGraphicsCard
+                        ? VideoHelp + " Converte pela " + encoder.Label + "."
+                        : VideoHelp + " Converte pela CPU (sem placa de vídeo compatível), e demora.";
+                    Arrange();
+                    // A run clears the log and says it for itself.
+                    if (processor == null)
+                        AppendLog(encoder.OnGraphicsCard
+                            ? "A conversão de vídeo vai usar a " + encoder.Label + " (" + encoder.Codec + ")."
+                            : "A conversão de vídeo vai usar a CPU (" + encoder.Codec + "): não achei placa de vídeo compatível.");
+                });
+            }) { IsBackground = true, Name = "LegendaTV encoder" }.Start();
         }
 
         protected override void OnLayout(LayoutEventArgs levent)
