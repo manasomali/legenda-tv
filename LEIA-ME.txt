@@ -28,8 +28,12 @@ O que ele faz em cada vídeo (.mkv, .mp4, .m4v, .avi)
 
 Opções (as chaves no meio da janela)
 - Salvar como .mkv (recomendado): TVs antigas costumam mostrar melhor a legenda embutida em .mkv do que em .mp4.
-- Converter o áudio para AC3: marque se a TV mostra a imagem mas fica sem som
-  (áudio E-AC3, DTS ou TrueHD). Só o áudio é convertido.
+- Converter o áudio para AAC estéreo: marque se a TV ou o projetor mostra a imagem mas fica sem som.
+  Acontece com áudio AC3, E-AC3, DTS ou TrueHD (muitos aparelhos não têm licença Dolby) e com
+  áudio 5.1, mesmo em AAC. O áudio que não for AAC ou MP3 estéreo vira AAC estéreo (o 5.1 é
+  misturado em dois canais); o vídeo continua só copiado. Um vídeo que já ficou em AC3 numa
+  versão anterior do programa é convertido de novo.
+  Sem essa opção, o registro avisa quais vídeos podem ficar sem som.
 - Converter o vídeo para H.264: marque se a TV toca o som mas a imagem fica preta. Acontece com
   vídeos HEVC (x265), de 10 bits, 4K ou HDR, que muitas TVs não decodificam. Só esses vídeos são
   convertidos, para H.264 de até 1080p (o HDR vira cores normais); os outros continuam só copiados.
