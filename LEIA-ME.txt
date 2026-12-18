@@ -27,6 +27,7 @@ O que ele faz em cada vídeo (.mkv, .mp4, .m4v, .avi)
 - Pula os vídeos que já estão prontos. Se você trocar o .srt depois, ele processa de novo.
 
 Opções (as chaves no meio da janela)
+O programa guarda as chaves como você as deixou: ao abrir de novo, elas voltam do mesmo jeito.
 - Salvar como .mkv (recomendado): TVs antigas costumam mostrar melhor a legenda embutida em .mkv do que em .mp4.
 - Converter o áudio para AAC estéreo: marque se a TV ou o projetor mostra a imagem mas fica sem som.
   Acontece com áudio AC3, E-AC3, DTS ou TrueHD (muitos aparelhos não têm licença Dolby) e com

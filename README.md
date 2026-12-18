@@ -29,6 +29,7 @@ O build usa `/warnaserror+`, então qualquer aviso do compilador o interrompe. O
 | `src/MainForm.cs` | A janela: layout, estados (escolher pasta, processando, concluído) e registro. |
 | `src/Controls.cs` | Controles desenhados à mão: área da pasta, chaves, botões, barra de progresso e totais. |
 | `src/Theme.cs` | Cores dos temas claro, escuro e alto contraste; escala de DPI e fontes. |
+| `src/Settings.cs` | Guarda as chaves de opção em `HKCU\Software\LegendaTV`, para a janela abrir como foi deixada. |
 | `src/FolderPicker.cs` | A janela de escolher pasta no estilo do Explorer. |
 | `src/Logo.cs`, `src/Shapes.cs` | O desenho do logo e as formas arredondadas. |
 | `tools/MakeIcon.cs` | Gera o `.ico` a partir de `src/Logo.cs` durante o build. |
