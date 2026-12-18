@@ -112,6 +112,10 @@ namespace LegendaTV
             };
             optionsCard = new Card(theme) { TabIndex = 1 };
             optionsCard.Controls.AddRange(new Control[] { mkvToggle, audioToggle, videoToggle, removeSrtToggle });
+            Remember(mkvToggle, "SaveAsMkv");
+            Remember(audioToggle, "ConvertAudio");
+            Remember(videoToggle, "ConvertVideo");
+            Remember(removeSrtToggle, "RemoveSubtitles");
 
             statusTitle = new Label { AutoEllipsis = true, UseMnemonic = false, Font = statusFont };
             statusDetail = new Label { AutoEllipsis = true, UseMnemonic = false, ForeColor = theme.Muted };
@@ -142,6 +146,13 @@ namespace LegendaTV
             EnableDrop(this);
             SetFolder(initialFolder);
             Arrange();
+        }
+
+        // Opens with the option as it was last left (its default the first time) and saves each change at once.
+        static void Remember(ToggleSwitch toggle, string name)
+        {
+            toggle.Checked = Settings.Get(name, toggle.Checked);
+            toggle.CheckedChanged += (sender, e) => Settings.Set(name, toggle.Checked);
         }
 
         Font AddFont(Font font)
